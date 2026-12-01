@@ -90,6 +90,13 @@ public class BowmanEntity extends AbstractRecruitEntity implements IRangedRecrui
         this.goalSelector.addGoal(8, new RecruitMoveTowardsTargetGoal(this, 1.15D, (float) this.getMeleeStartRange()));
     }
     @Override
+    public boolean canShootNow() {
+        boolean bow = RecruitRangedBowAttackGoal.isHoldingBow(this) || this.getInventory().hasAnyMatching(RecruitRangedBowAttackGoal::isBow);
+        if (!bow) return false;
+        return !RecruitsServerConfig.RangedRecruitsNeedArrowsToShoot.get() || this.getInventory().hasAnyMatching(item -> item.is(ItemTags.ARROWS));
+    }
+
+    @Override
     public double getMeleeStartRange() {
         return 5D;
     }

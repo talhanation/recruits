@@ -1,6 +1,9 @@
 package com.talhanation.recruits.world;
 
+import com.talhanation.recruits.ClaimEvents;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -11,10 +14,12 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
+import javax.annotation.Nullable;
 import java.util.*;
 
 /**
- * Ein Dorf = eine Mitte (die erste gefundene Glocke) und ein Radius von 48 Blöcken.
+ * Ein Dorf = eine Mitte (die erste gefundene Glocke) und ein Radius von 48 Blöcken. Liegt die Glocke in einem
+ * Claim, ist das Dorf genau der Claim (siehe {@link #isInRange}); ein Claim hat dann nur ein Dorf.
  */
 public class RecruitsVillage {
 
@@ -27,10 +32,21 @@ public class RecruitsVillage {
     public static class NobleEntry {
         public final int slot;
         public String traderType;
+        /** Die Missionen dieses Nobles (höchstens {@link NobleQuestRegistry#MAX_OFFERS}). */
+        public final List<NobleQuest> offers = new ArrayList<>();
+        public long offersDay = -1;
 
         public NobleEntry(int slot, String traderType) {
             this.slot = slot;
             this.traderType = traderType == null ? "" : traderType;
+        }
+
+        @Nullable
+        public NobleQuest getOffer(UUID offerId) {
+            for (NobleQuest quest : offers) {
+                if (quest.id.equals(offerId)) return quest;
+            }
+            return null;
         }
     }
 
@@ -53,7 +69,11 @@ public class RecruitsVillage {
     public final Map<UUID, Integer> playerReputation = new HashMap<>();
     public final Map<String, Integer> factionReputation = new HashMap<>();
 
+    /** @deprecated Missionen gehören jetzt zum Noble ({@link NobleEntry#offers}); bleibt leer. */
+    @Deprecated
     public final List<NobleQuest> offers = new ArrayList<>();
+    /** @deprecated siehe {@link NobleEntry#offersDay}. */
+    @Deprecated
     public long offersDay = -1;
 
     public RecruitsVillage(UUID id, ResourceKey<Level> dimension, BlockPos center) {
@@ -74,8 +94,37 @@ public class RecruitsVillage {
         return center;
     }
 
+    /**
+     * In the village: in the claim its bell lies in - then the village is exactly the claim - else within
+     * {@link #RADIUS} of the bell.
+     */
     public boolean isInRange(ResourceKey<Level> dim, BlockPos pos) {
-        return dimension.equals(dim) && center.distSqr(pos) <= RADIUS_SQR;
+        if (!dimension.equals(dim)) return false;
+        RecruitsClaim claim = getClaim();
+        if (claim != null) return claim.containsChunk(new ChunkPos(pos));
+        return center.distSqr(pos) <= RADIUS_SQR;
+    }
+
+    /** The claim the bell lies in, or null. Claims exist only in the overworld. */
+    @Nullable
+    public RecruitsClaim getClaim() {
+        if (!Level.OVERWORLD.equals(dimension) || ClaimEvents.recruitsClaimManager == null) return null;
+        RecruitsClaim claim = ClaimEvents.recruitsClaimManager.getClaim(new ChunkPos(center));
+        return claim == null || claim.isRemoved ? null : claim;
+    }
+
+    /** A box around the whole village (its claim, or the radius around the bell), to look for villagers in. */
+    public AABB getArea() {
+        RecruitsClaim claim = getClaim();
+        if (claim == null || claim.getClaimedChunks().isEmpty()) return new AABB(center).inflate(RADIUS);
+        int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        for (ChunkPos chunk : claim.getClaimedChunks()) {
+            minX = Math.min(minX, chunk.getMinBlockX());
+            minZ = Math.min(minZ, chunk.getMinBlockZ());
+            maxX = Math.max(maxX, chunk.getMaxBlockX() + 1);
+            maxZ = Math.max(maxZ, chunk.getMaxBlockZ() + 1);
+        }
+        return new AABB(minX, center.getY() - RADIUS, minZ, maxX, center.getY() + RADIUS, maxZ);
     }
 
     public double distanceSqr(BlockPos pos) {
@@ -98,10 +147,13 @@ public class RecruitsVillage {
         return count + nobles.size();
     }
 
-    /** 7–16 Einwohner: 1 · 17–26: 2 · ab 27: 3 (mit Defaults). */
+    /**
+     * Mit Defaults (7 / 7): der 8. Einwohner wird Noble, der 15. der zweite, der 22. der dritte usw. -
+     * immer nach {@code perAdditional} weiteren Einwohnern einer mehr (Nobles zählen als Einwohner mit).
+     */
     public static int getDesiredNobles(int inhabitants, int minInhabitants, int perAdditional, int max) {
-        if (inhabitants < minInhabitants) return 0;
-        int desired = 1 + (inhabitants - minInhabitants) / Math.max(1, perAdditional);
+        if (inhabitants <= minInhabitants) return 0;
+        int desired = 1 + (inhabitants - minInhabitants - 1) / Math.max(1, perAdditional);
         return Math.min(desired, max);
     }
 
@@ -163,11 +215,21 @@ public class RecruitsVillage {
 
     /* ===================== Aufträge ===================== */
 
+    /** Eine Mission irgendeines Nobles des Dorfes. */
+    @Nullable
     public NobleQuest getOffer(UUID offerId) {
-        for (NobleQuest quest : offers) {
-            if (quest.id.equals(offerId)) return quest;
+        for (NobleEntry noble : nobles.values()) {
+            NobleQuest quest = noble.getOffer(offerId);
+            if (quest != null) return quest;
         }
         return null;
+    }
+
+    /** Alle Missionen der Nobles des Dorfes. */
+    public List<NobleQuest> getAllOffers() {
+        List<NobleQuest> all = new ArrayList<>();
+        for (NobleEntry noble : nobles.values()) all.addAll(noble.offers);
+        return all;
     }
 
     /* ===================== NBT ===================== */
@@ -181,7 +243,6 @@ public class RecruitsVillage {
         tag.putLong("lastNobleDeathDay", lastNobleDeathDay);
         tag.putLong("lastResidentSeenTime", lastResidentSeenTime);
         tag.putLong("emptyLoadedTicks", emptyLoadedTicks);
-        tag.putLong("offersDay", offersDay);
 
         ListTag residentList = new ListTag();
         residents.forEach((uuid, day) -> {
@@ -198,6 +259,10 @@ public class RecruitsVillage {
             entry.putUUID("uuid", uuid);
             entry.putInt("slot", noble.slot);
             entry.putString("type", noble.traderType);
+            entry.putLong("offersDay", noble.offersDay);
+            ListTag nobleOffers = new ListTag();
+            for (NobleQuest quest : noble.offers) nobleOffers.add(quest.toNBT());
+            entry.put("offers", nobleOffers);
             nobleList.add(entry);
         });
         tag.put("nobles", nobleList);
@@ -220,9 +285,6 @@ public class RecruitsVillage {
         });
         tag.put("factionReputation", factionRepList);
 
-        ListTag offerList = new ListTag();
-        for (NobleQuest quest : offers) offerList.add(quest.toNBT());
-        tag.put("offers", offerList);
 
         return tag;
     }
@@ -241,7 +303,6 @@ public class RecruitsVillage {
         village.lastNobleDeathDay = tag.contains("lastNobleDeathDay") ? tag.getLong("lastNobleDeathDay") : Long.MIN_VALUE / 2;
         village.lastResidentSeenTime = tag.getLong("lastResidentSeenTime");
         village.emptyLoadedTicks = tag.getLong("emptyLoadedTicks");
-        village.offersDay = tag.contains("offersDay") ? tag.getLong("offersDay") : -1;
 
         ListTag residentList = tag.getList("residents", Tag.TAG_COMPOUND);
         for (int i = 0; i < residentList.size(); i++) {
@@ -252,7 +313,13 @@ public class RecruitsVillage {
         ListTag nobleList = tag.getList("nobles", Tag.TAG_COMPOUND);
         for (int i = 0; i < nobleList.size(); i++) {
             CompoundTag entry = nobleList.getCompound(i);
-            if (entry.hasUUID("uuid")) village.addNoble(entry.getUUID("uuid"), entry.getInt("slot"), entry.getString("type"));
+            if (!entry.hasUUID("uuid")) continue;
+            village.addNoble(entry.getUUID("uuid"), entry.getInt("slot"), entry.getString("type"));
+            NobleEntry noble = village.nobles.get(entry.getUUID("uuid"));
+            if (noble == null) continue;
+            noble.offersDay = entry.contains("offersDay") ? entry.getLong("offersDay") : -1;
+            ListTag nobleOffers = entry.getList("offers", Tag.TAG_COMPOUND);
+            for (int j = 0; j < nobleOffers.size(); j++) noble.offers.add(NobleQuest.fromNBT(nobleOffers.getCompound(j)));
         }
 
         ListTag playerRepList = tag.getList("playerReputation", Tag.TAG_COMPOUND);
@@ -267,10 +334,6 @@ public class RecruitsVillage {
             village.factionReputation.put(entry.getString("faction"), NobleReputation.clamp(entry.getInt("value")));
         }
 
-        ListTag offerList = tag.getList("offers", Tag.TAG_COMPOUND);
-        for (int i = 0; i < offerList.size(); i++) {
-            village.offers.add(NobleQuest.fromNBT(offerList.getCompound(i)));
-        }
 
         return village;
     }

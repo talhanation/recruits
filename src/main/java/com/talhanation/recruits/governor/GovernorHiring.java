@@ -82,14 +82,30 @@ public final class GovernorHiring {
     /** A jobless villager of the noble's village who becomes the new unit, null if there is none. */
     @Nullable
     public static Villager pickVillager(ServerLevel level, VillagerNobleEntity noble) {
+        return pickVillager(level, noble, null);
+    }
+
+    /** Like {@link #pickVillager(ServerLevel, VillagerNobleEntity)}: the owner's reputation decides how many jobless it needs. */
+    @Nullable
+    public static Villager pickVillager(ServerLevel level, VillagerNobleEntity noble, @Nullable UUID owner) {
         RecruitsVillageManager villageManager = VillageEvents.villageManager;
         if (villageManager == null) return null;
-        return villageManager.pickVillagerForHire(level, noble);
+        return villageManager.pickVillagerForHire(level, noble, owner);
     }
 
     /** True if the config wants a villager for every hire and the noble has none to give. */
     public static boolean lacksVillager(ServerLevel level, VillagerNobleEntity noble) {
-        return RecruitsServerConfig.NobleVillagerNeedsVillagers.get() && pickVillager(level, noble) == null;
+        return lacksVillager(level, noble, null);
+    }
+
+    public static boolean lacksVillager(ServerLevel level, VillagerNobleEntity noble, @Nullable UUID owner) {
+        return RecruitsServerConfig.NobleVillagerNeedsVillagers.get() && pickVillager(level, noble, owner) == null;
+    }
+
+    /** The owner's reputation in the noble's village, 0 without the reputation system. */
+    public static int getReputation(ServerLevel level, @Nullable UUID owner, VillagerNobleEntity noble) {
+        RecruitsVillageManager villageManager = VillageEvents.villageManager;
+        return villageManager == null ? 0 : villageManager.getReputationAt(level.getServer(), owner, noble);
     }
 
     /**
@@ -98,9 +114,14 @@ public final class GovernorHiring {
      */
     @Nullable
     public static AbstractRecruitEntity createFromNoble(ServerLevel level, VillagerNobleEntity noble, EntityType<?> type) {
+        return createFromNoble(level, noble, type, null);
+    }
+
+    @Nullable
+    public static AbstractRecruitEntity createFromNoble(ServerLevel level, VillagerNobleEntity noble, EntityType<?> type, @Nullable UUID owner) {
         Villager villager = null;
         if (RecruitsServerConfig.NobleVillagerNeedsVillagers.get()) {
-            villager = pickVillager(level, noble);
+            villager = pickVillager(level, noble, owner);
             if (villager == null) return null;
         }
 

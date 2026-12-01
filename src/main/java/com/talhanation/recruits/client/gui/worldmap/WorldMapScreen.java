@@ -121,6 +121,11 @@ public class WorldMapScreen extends Screen {
         return player.hasPermissions(2) && player.isCreative();
     }
 
+    /** Teleporting from the map: admins in creative or spectator mode. */
+    public boolean canTeleport() {
+        return player.hasPermissions(2) && (player.isCreative() || player.isSpectator());
+    }
+
     public boolean isPanningMap() {
         return isDragging;
     }
@@ -747,6 +752,16 @@ public class WorldMapScreen extends Screen {
         claimController.claimChunk(selectedChunk);
     }
 
+    /** Adds the selected chunk to this one of the claims next to it. */
+    public void claimChunk(RecruitsClaim claim) {
+        claimController.claimChunk(selectedChunk, claim);
+    }
+
+    /** The claims of the own faction next to the selected chunk. */
+    public List<RecruitsClaim> getOwnNeighborClaims() {
+        return claimController.getOwnNeighborClaims(selectedChunk);
+    }
+
     @Nullable
     public RecruitsClaim getNeighborClaim(ChunkPos chunk) {
         return claimController.getNeighborClaim(chunk);
@@ -797,8 +812,16 @@ public class WorldMapScreen extends Screen {
         return claimController.canExecuteClaimChunk(selectedChunk);
     }
 
+    public boolean canExecuteClaimChunkEntry(RecruitsClaim claim) {
+        return claimController.canExecuteClaimChunk(selectedChunk, claim);
+    }
+
     public Component getClaimChunkDisabledReason() {
         return claimController.getClaimChunkDisabledReason(selectedChunk);
+    }
+
+    public Component getClaimChunkDisabledReason(RecruitsClaim claim) {
+        return claimController.getClaimChunkDisabledReason(selectedChunk, claim);
     }
 
     public boolean canShowClaimAreaEntry() {

@@ -18,15 +18,19 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.Boat;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
@@ -53,6 +57,9 @@ import java.util.UUID;
  * target and allowed to fight       -> FIGHT at a {@link Station}
  * otherwise                         -> ORDERS (HOMEWARD stays HOMEWARD)
  * </pre>
+ * Quiet in ORDERS on a patrol or wandering freely, he also gathers what
+ * floats about: friendly recruits out of the water and the hold and guns of
+ * a wreck, see {@link #gather}.
  * The guns fire at whatever comes into their arc in every mode but HARBOUR.
  *
  * <b>How she gets there</b> is one pipeline, every tick in {@link #steer}:
@@ -78,8 +85,11 @@ public final class CaptainShipController {
     /** What he does. See the class comment for when. */
     private enum Mode { ORDERS, FIGHT, HOMEWARD, FLEE, HARBOUR }
 
-    /** Where he lies in a FIGHT: free to manoeuvre round the target, at the hold position, or with the one he follows. */
-    private enum Station { MANOEUVRE, HOLD, FOLLOW }
+    /**
+     * Where he lies in a FIGHT: free to manoeuvre round the target, at the hold position, with the one he follows,
+     * or alongside the target ship for his crew to board it (see troops).
+     */
+    private enum Station { MANOEUVRE, HOLD, FOLLOW, BOARD }
 
     /** The harbour routine: way off, ashore for the upkeep, aboard again, repair and balls into the hold. */
     private enum Step { MOOR, ASHORE, BOARD, REPAIR }
@@ -146,6 +156,8 @@ public final class CaptainShipController {
 
     // ---- decisions ----
     private static final int DECIDE_INTERVAL = 20, MIN_MODE_TICKS = 100;
+    /** below this share of her hull she retreats while an enemy is about (H10) */
+    private static final float RETREAT_HULL = 0.15F;
     /** ticks he makes for the last known position of a target out of sight */
     private static final int OUT_OF_SIGHT = 100;
     /** ticks without any contact before the fight is over */
@@ -197,6 +209,14 @@ public final class CaptainShipController {
     /** ticks furled canvas stays furled; ticks between two presses of the sail key */
     private static final int SAIL_HOLD = 60, SAIL_KEY_LOCK = 4;
 
+    // ---- gathering: wrecks and recruits in the water ----
+    /** blocks round her he looks for them; blocks a wreck may lie off her to be cleared; blocks beyond her hull a recruit is taken aboard from */
+    private static final double GATHER_RADIUS = 48.0D, LOOT_REACH = 10.0D, PICK_UP_REACH = 4.0D;
+    /** ticks between two looks for something; per slot taken from a wreck; per gun taken off it */
+    private static final int GATHER_LOOK = 40, LOOT_STACK = 10, LOOT_CANNON = 40;
+    /** ticks she may take to get there; ticks something she could not get at is left alone; ticks after a full hold or no free seat */
+    private static final int GATHER_TIMEOUT = 1200, GATHER_SKIP = 6000, GATHER_PAUSE = 600;
+
     // ---- lookout, traffic and getting clear ----
     private static final int LOOKOUT_INTERVAL = 5, SHIP_LOOK = 10, SHIPS_NEAR_INTERVAL = 20, STUCK_CHECK = 40;
     /** blocks/tick: below 16 km/h a grounding or a touch costs no hull */
@@ -214,6 +234,31 @@ public final class CaptainShipController {
     private static final double TRAFFIC_RANGE = 48.0D;
     private static final int DODGE_LOOK = 60, DODGE_TICKS = 50;
     private static final float DODGE_ANGLE = 30.0F;
+
+    // ---- troops ashore and boarding, see troops ----
+    /** below this share of her hull she starts no fight (K2) */
+    private static final float SERIOUS_DAMAGE = 0.33F;
+    /** blocks she keeps from a target when only her bowmen can shoot */
+    private static final double BOW_RANGE = 20.0D;
+    /** blocks from her hull within which enemies ashore are met by her soldiers (K7) */
+    private static final double LAND_CLOSE = 12.0D;
+    /** blocks around the soldiers ashore enemies are looked for; ticks without any until they come back aboard (L5) */
+    private static final double ASHORE_WATCH = 48.0D;
+    private static final int ASHORE_QUIET = 200;
+    /** ticks after which the order to mount is given again; blocks from her within which they are told to mount, else to the shore first */
+    private static final int REMOUNT = 180;
+    private static final double MOUNT_NEAR = 24.0D;
+    /** blocks between the hulls: she goes alongside for boarding within the first (K7), the crew steps across within the second */
+    private static final double BOARD_CLOSE = 8.0D, BOARD_REACH = 3.0D;
+    /** ticks a boarding may last; ticks a ship without a free seat is not boarded */
+    private static final int BOARDING_TIMEOUT = 1200, BOARD_FULL = 600;
+    /** L2: ticks she keeps one way before she turns and runs back, broadside on to the guns ashore */
+    private static final int SHUTTLE_TICKS = 160;
+    /** K9: blocks the current target may be further off than the nearest and still stay the target */
+    private static final double TARGET_KEEP = 8.0D;
+    /** K10: ticks between two looks whether the target gets away; blocks it must gain each time, twice in a row */
+    private static final int FLEE_LOOK = 100;
+    private static final double FLEE_GAIN = 6.0D;
 
     // ---- guns ----
     private static final int GUN_CHECK = 4, CROWDED_DECK = 4;
@@ -259,6 +304,48 @@ public final class CaptainShipController {
     private final Map<Integer, Integer> ignored = new HashMap<>();
     private int lastContact = Integer.MIN_VALUE / 2, lastTarget = Integer.MIN_VALUE / 2, lastHit = Integer.MIN_VALUE / 2;
     private List<Contact> contacts = List.of(), warContacts = List.of();
+
+    // ---- gathering ----
+    /** what she makes for: a wreck to clear, or a recruit to take aboard */
+    @Nullable private Entity gathering;
+    private boolean gatherWreck;
+    private int gatherSince, gatherNext, gatherLooked = Integer.MIN_VALUE / 2, holdFullUntil, seatsFullUntil, lootedStacks, lootedCannons;
+    /** what she could not get at or has cleared, and until when it is left alone */
+    private final Map<UUID, Integer> gatherSkip = new HashMap<>();
+
+    // ---- troops ashore and boarding ----
+    /** his soldiers ashore - sent by an order to land (L3) or against enemies close to the shore (K7) */
+    private final List<UUID> ashore = new ArrayList<>();
+    /** they went ashore against enemies, not by an order: back aboard once those are gone */
+    private boolean landedForFight;
+    /** the land spot of the order they went ashore for; where she lies for them to come back aboard */
+    @Nullable private BlockPos landingOrder;
+    @Nullable private Vec3 landingStation;
+    private int landQuietSince, reboardSince = -1, mountOrderedAt;
+    /** his soldiers sent across to an enemy ship, and that ship */
+    private final List<UUID> boarders = new ArrayList<>();
+    @Nullable private Entity boardTarget;
+    private int boardSince;
+    /** ships without a free seat, by id, until when they are not boarded */
+    private final Map<Integer, Integer> boardFull = new HashMap<>();
+    /** L2: the way she runs now along the guns ashore (true: starboard towards them), since when, for which target */
+    private boolean shuttleStarboard;
+    private int shuttleSince, shuttleOf = Integer.MIN_VALUE;
+    /** K10: the target, its distance at the last look, how often in a row it got further away */
+    private int fleeOf = Integer.MIN_VALUE, fleeLooked, fleeCount;
+    private double fleeDistance;
+    /** K12: her ship went down under him - see takeSunk */
+    private boolean sunk;
+    /** L3: since when she lies still near the land spot of an order */
+    private int stillSince = -1;
+    /** the soldiers ashore were handed over to a governor or commander (a mission, D3/B3): they come back only when called */
+    private boolean handedOver;
+
+    // ---- mission (defend or blockade a claim, see CaptainMission) ----
+    /** where the mission wants her, null: none - comes before the orders */
+    @Nullable private BlockPos missionPoint;
+    /** below this share of her hull she starts no fight - by the risk of the mission */
+    private float seriousDamage = SERIOUS_DAMAGE;
 
     // ---- reports ----
     private final Map<UUID, Integer> reported = new HashMap<>();
@@ -376,6 +463,59 @@ public final class CaptainShipController {
 
     public boolean isRetreating() {
         return this.retreat != null;
+    }
+
+    /** The spot the mission wants her at - she sails there instead of to the sail position of the orders; null: none. */
+    public void setMissionPoint(@Nullable BlockPos point) {
+        this.missionPoint = point;
+    }
+
+    /** Below this share of her hull she starts no fight (K2) - the mission sets it by its risk. */
+    public void setSeriousDamage(float share) {
+        this.seriousDamage = share;
+    }
+
+    /** @return true while the controller itself changes the follow state - that is no player order */
+    public boolean isInternalOrder() {
+        return this.internalOrder;
+    }
+
+    /** @return his soldiers aboard her, the captain not counted - 0 not at the helm */
+    public int soldiersAboard() {
+        return this.ship == null || !this.isActive() ? 0 : this.aboard().size();
+    }
+
+    /**
+     * D3, B3: everyone aboard goes ashore next to her, towards him, and follows him - a governor or commander who
+     * needs them more. They come back only with {@link #recallHandedOver}. @return how many went
+     */
+    public int handOver(Entity to) {
+        if (this.ship == null || !this.isActive() || !this.ashore.isEmpty() || this.reboardSince >= 0) return 0;
+        List<AbstractRecruitEntity> troops = this.aboard();
+        if (troops.isEmpty()) return 0;
+        this.sendAshore(troops, this.shoreNear(stateOf(this.ship), to.blockPosition()), null, false);
+        RecruitCommanderUtil.setRecruitsFollow(troops, to.getUUID());
+        this.handedOver = true;
+        return troops.size();
+    }
+
+    /** @return true while soldiers of his are handed over to somebody ashore */
+    public boolean hasHandedOver() {
+        return this.handedOver && !this.ashore.isEmpty();
+    }
+
+    /** The soldiers handed over come back aboard - she waits for them where they went ashore. */
+    public void recallHandedOver() {
+        if (!this.handedOver) return;
+        this.handedOver = false;
+        if (this.ship != null && !this.ashore.isEmpty()) this.callAboard();
+    }
+
+    /** @return true once after her ship went down under him (K12) - he goes home from there, see CaptainEntity */
+    public boolean takeSunk() {
+        boolean was = this.sunk;
+        this.sunk = false;
+        return was;
     }
 
     /** @return blocks he engages from: the effective distance of a ball shot */
@@ -532,15 +672,22 @@ public final class CaptainShipController {
             this.enter(Mode.FIGHT);
         }
         if (this.mode == Mode.FIGHT) this.engage();
+        this.troops(own);
+        if (!this.mayGather()) this.endGather();
+        else if (this.gathering == null && now - this.gatherLooked >= GATHER_LOOK) this.lookForGathering();
         this.commandCrew();
     }
 
     /** @return where to fight, null: no fight - hold fire, nothing to fire, or keep patrolling (the guns still take what passes) */
     @Nullable
     private Station wantedStation() {
-        if (!this.captain.getShouldRanged() || !this.hasGunsAndAmmo()) return null;
-        if (this.strategicFire()) return Station.HOLD;
+        boolean guns = this.captain.getShouldRanged() && this.hasGunsAndAmmo();
+        if (this.strategicFire()) return guns ? Station.HOLD : null;
         if (this.target == null) return null;
+        // K2: guns with balls or bowmen with arrows, and no serious damage - else alongside to board (K7, K8, K11) or no fight
+        boolean atRange = this.canFightAtRange();
+        boolean board = this.wantsToBoard(atRange);
+        if (!atRange && !board) return null;
         if (this.onPatrol()) {
             AbstractLeaderEntity.EnemyAction action = AbstractLeaderEntity.EnemyAction.fromIndex(this.captain.getEnemyAction());
             if (action == AbstractLeaderEntity.EnemyAction.KEEP_PATROLLING) return null;
@@ -550,6 +697,7 @@ public final class CaptainShipController {
             if (follow == 2 || follow == 3 || follow == 4) return Station.HOLD;
             if (follow == 1 || follow == 5) return Station.FOLLOW;
         }
+        if (board) return Station.BOARD;
         // no way on, or a monster or swimmer not worth sailing for: broadside on from where she is
         if (!this.profile.canMakeWay() || this.target.minor()) return Station.HOLD;
         return Station.MANOEUVRE;
@@ -571,16 +719,19 @@ public final class CaptainShipController {
         if (this.captain.getState() == 3) return underFire ? Reason.FIRED_UPON : null; // passive
         if (this.captain.getLeaderState() == AbstractLeaderEntity.State.RETREATING) return Reason.HEALTH;
         if (this.warContacts.isEmpty()) return null;
-        if (this.profile.hull() * 100.0F < RecruitsServerConfig.CaptainRetreatHullPercent.get()) return Reason.HULL;
+        if (this.profile.hull() < RETREAT_HULL) return Reason.HULL;
         if (this.captain.getHealth() < this.captain.getMaxHealth() * 0.25F) return Reason.HEALTH;
         for (Contact contact : this.warContacts) {
             boolean armed = (contact.isShip() && (contact.guns() > 0 || contact.ramBow())) || contact.kind() == Kind.SIEGE_WEAPON;
-            if (armed && !contact.sinking() && !this.hasGunsAndAmmo()) return Reason.NO_MEANS;
+            // K11: nothing to shoot with - a ship he can still board, else away
+            boolean meansLeft = this.hasGunsAndAmmo() || this.bowmenWithArrows()
+                    || (contact.isShip() && !this.isFull(contact.entity()) && !this.meleeAboard().isEmpty());
+            if (armed && !contact.sinking() && !meansLeft) return Reason.NO_MEANS;
         }
         return null;
     }
 
-    /** The priority filters, the score sorts within: guns that reach her +2, a ram bow close by +2, battered +1, minus distance / 50, the current target +0.3. */
+    /** The priority filters; within it the nearest first (K9) - the current target stays while it is at most TARGET_KEEP further off. */
     @Nullable
     private Contact chooseTarget(State own) {
         int now = this.captain.tickCount;
@@ -610,21 +761,11 @@ public final class CaptainShipController {
         }).toList();
         if (chosen.isEmpty()) chosen = all;
 
-        ShipProfile.Gun enemyBall = ShipProfile.gun(ShipProfile.Ammo.BALL, false); // his powder does not show
-        double enemyReach = enemyBall != null ? enemyBall.maxRange() : 78.0D;
         Contact best = null;
         double bestScore = -Double.MAX_VALUE;
         for (Contact contact : chosen) {
-            double distance = contact.distanceTo(own.x(), own.z()), score;
-            if (priority == IHasTargetPriority.TargetPriority.CLOSEST) {
-                score = -distance;
-            } else {
-                score = -distance / 50.0D;
-                if (contact.guns() > 0 && distance <= enemyReach) score += 2.0D;
-                if (contact.ramBow() && distance < 3.0D * contact.length()) score += 2.0D;
-                if (contact.hullBelowHalf() || contact.sails() > 0) score += 1.0D;
-                if (this.target != null && this.target.entity() == contact.entity()) score += 0.3D;
-            }
+            double score = -contact.distanceTo(own.x(), own.z());
+            if (this.target != null && this.target.entity() == contact.entity()) score += TARGET_KEEP;
             if (score > bestScore) {
                 bestScore = score;
                 best = contact;
@@ -675,6 +816,35 @@ public final class CaptainShipController {
             this.target = null;
             this.fightStart = null;
         }
+        this.letFleeingGo();
+    }
+
+    /**
+     * K10: a target that gets away - further off twice in a row, heading away from her - is let go, like the
+     * commander lets fleeing enemies go. Not while she boards it.
+     */
+    private void letFleeingGo() {
+        Contact target = this.target;
+        int now = this.captain.tickCount;
+        if (target == null || this.station == Station.BOARD) {
+            this.fleeOf = Integer.MIN_VALUE;
+            return;
+        }
+        if (now - this.fleeLooked < FLEE_LOOK && this.fleeOf == target.entity().getId()) return;
+        double dx = target.x() - this.ship.getX(), dz = target.z() - this.ship.getZ(), distance = Math.hypot(dx, dz);
+        Vec3 heading = forward(target.yaw());
+        boolean away = target.speed() > 0.02F && heading.x * dx + heading.z * dz > 0.0D;
+        if (this.fleeOf == target.entity().getId() && away && distance - this.fleeDistance >= FLEE_GAIN) this.fleeCount++;
+        else this.fleeCount = 0;
+        this.fleeOf = target.entity().getId();
+        this.fleeDistance = distance;
+        this.fleeLooked = now;
+        if (this.fleeCount < 2) return;
+        this.ignored.put(target.entity().getId(), now + LEASH_IGNORE);
+        this.tell(Component.translatableWithFallback("chat.recruits.text.captain_let_go", "%s: %s is fleeing, we let it go.",
+                this.captain.getName().getString(), target.entity().getName()));
+        this.target = null;
+        this.fleeOf = Integer.MIN_VALUE;
     }
 
     /** No enemy for a while: shields down, back to the route. */
@@ -742,6 +912,10 @@ public final class CaptainShipController {
             boolean mayFire = this.captain.getShouldRanged() && this.captain.getState() != 3 && (this.target == null || inSight);
             this.guns(own, mayFire, this.retreat != null ? 0 : this.reserve());
         }
+        if (this.gathering != null && now % LOOT_STACK == Math.floorMod(this.captain.getId(), LOOT_STACK)) {
+            if (this.mayGather()) this.gather();
+            else this.endGather();
+        }
         // quiet: mend what can be mended at sea, one handful a second
         if (this.target == null && this.retreat == null && this.mode != Mode.HARBOUR && now - this.lastContact > CALM
                 && now % 20 == Math.floorMod(this.captain.getId(), 20) && (this.profile.canPatchHull() || this.profile.canPatchSails())) {
@@ -770,9 +944,376 @@ public final class CaptainShipController {
         return RecruitsServerConfig.CaptainAmmoReserveVolleys.get() * this.profile.guns();
     }
 
+    /* ====================== troops ashore and boarding ======================= */
+    //
+    // His soldiers fight off the ship too - the guns and the bowmen aboard go on firing meanwhile:
+    //   L3  an order to move or hold on land: she lies as close as she gets, they go ashore there and hold it -
+    //       with the spot in reach of her guns, else at the shore next to her (L4). A new order calls them back.
+    //   K7  enemies ashore close to her: the soldiers who fight hand to hand go ashore against them; once those
+    //       are gone they come back aboard (L5).
+    //   K7  an enemy ship close by, K8/K11 nothing left to shoot with: she goes alongside (Station.BOARD) and the
+    //       same soldiers go across - they fight from its seats (K14). Done, failed or too long: back aboard.
+    // While they come back she waits where they went ashore. A retreat leaves them behind.
+
+    /** K2: guns with balls or bowmen with arrows, and no serious damage. */
+    private boolean canFightAtRange() {
+        boolean guns = this.captain.getShouldRanged() && this.hasGunsAndAmmo();
+        return (guns || this.bowmenWithArrows()) && this.profile.hull() >= this.seriousDamage;
+    }
+
+    /** Alongside the target ship: it is close (K7), or there is nothing else to fight it with (K8, K11). */
+    private boolean wantsToBoard(boolean atRange) {
+        Contact target = this.target;
+        if (target == null || !target.isShip() || target.sinking() || this.captain.getState() == 3) return false;
+        if (this.boardTarget == target.entity() && !this.boarders.isEmpty()) return true; // they are across: stay alongside
+        if (!this.profile.canMakeWay() || this.meleeAboard().isEmpty() || this.isFull(target.entity())) return false;
+        if (this.gap(target) <= BOARD_CLOSE) return true;
+        return !atRange && this.profile.hull() >= this.seriousDamage;
+    }
+
+    /** A ship that had no free seat for the boarders, a while ago. */
+    private boolean isFull(Entity other) {
+        Integer until = this.boardFull.get(other.getId());
+        return until != null && until > this.captain.tickCount;
+    }
+
+    /** @return blocks between her hull and the contact's, roughly - 0 alongside */
+    private double gap(Contact contact) {
+        double distance = Math.hypot(contact.x() - this.ship.getX(), contact.z() - this.ship.getZ());
+        return Math.max(0.0D, distance - (this.profile.length + contact.length()) / 2.0D);
+    }
+
+    /** Alongside the target ship on the side she is on, parallel to it, at its speed. */
+    private Goal boardGoal(State own, boolean calm) {
+        Contact target = this.target;
+        CompoundTag its = SmallShipsBridge.getProfile(target.entity());
+        double offset = Math.max(1.0F, its.getFloat("Beam")) / 2.0D + this.profile.beam / 2.0D + 1.5D;
+        Vec3 fwd = forward(target.yaw());
+        double side = (own.x() - target.x()) * -fwd.z + (own.z() - target.z()) * fwd.x;
+        double sign = side >= 0.0D ? 1.0D : -1.0D;
+        double x = target.x() - fwd.z * offset * sign, z = target.z() + fwd.x * offset * sign;
+        this.goalSpeed = Math.max(0.0F, target.speed());
+        return new Goal(x, z, target.yaw(), true, this.goalSpeed, Math.max(2.0F, this.profile.beam), calm);
+    }
+
+    /** Every DECIDE_INTERVAL at the helm, not in a retreat or the harbour routine. */
+    private void troops(State own) {
+        int now = this.captain.tickCount;
+        this.boarding();
+        if (this.reboardSince >= 0) {
+            this.waitForReboard();
+            return;
+        }
+        if (this.handedOver) {
+            if (this.resolve(this.ashore).isEmpty()) {
+                this.handedOver = false;
+                this.forgetLanding();
+            }
+            return; // they belong to somebody else until called back
+        }
+        BlockPos order = this.landOrder();
+        if (!this.ashore.isEmpty()) {
+            if (this.resolve(this.ashore).isEmpty()) {
+                this.forgetLanding();
+            } else if (this.landedForFight) {
+                if (this.enemiesNearAshore()) this.landQuietSince = now;
+                else if (now - this.landQuietSince >= ASHORE_QUIET) this.callAboard();
+            } else if (order == null || !order.equals(this.landingOrder)) {
+                this.callAboard();
+            }
+            return;
+        }
+        // L3: the order wants them on land - once she lies as close as she gets
+        if (order == null) {
+            this.landingOrder = null;
+            this.stillSince = -1;
+        } else if (!order.equals(this.landingOrder) && this.mode == Mode.ORDERS) {
+            if (Math.abs(own.speed()) >= 0.03F) this.stillSince = -1;
+            else if (this.stillSince < 0) this.stillSince = now;
+            BlockPos shore = this.shoreNear(own, order);
+            boolean near = Math.hypot(shore.getX() + 0.5D - own.x(), shore.getZ() + 0.5D - own.z()) <= this.profile.length / 2.0D + 24.0D;
+            if (this.hasArrived() || (near && this.stillSince >= 0 && now - this.stillSince >= 60)) {
+                this.stillSince = -1;
+                this.landByOrder(order, own);
+                return;
+            }
+        }
+        // K7: enemies ashore close to her
+        if (this.boarders.isEmpty() && this.mode != Mode.HOMEWARD) {
+            Contact close = this.closeLandContact(own);
+            if (close != null) this.landAgainst(close);
+        }
+    }
+
+    /** The spot of a move or hold order that lies on land, null if there is none or it is on the water. */
+    @Nullable
+    private BlockPos landOrder() {
+        if (this.onPatrol() || this.missionPoint != null) return null;
+        int follow = this.captain.getFollowState();
+        if (follow != 0 && follow != 2 && follow != 3 && follow != 4) return null;
+        if (follow == 0 && this.captain.getMovePos() == null) return null; // wandering freely
+        BlockPos sail = this.captain.getSailPos();
+        return sail != null && isLand(this.ship.level(), sail.getX(), sail.getZ()) ? sail : null;
+    }
+
+    /** @return true for a loaded column whose top is not water */
+    private static boolean isLand(Level level, int x, int z) {
+        if (!level.hasChunk(x >> 4, z >> 4)) return false;
+        int top = level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) - 1;
+        return !level.getFluidState(new BlockPos(x, top, z)).is(FluidTags.WATER);
+    }
+
+    /** @return the first land on the straight line from her to the spot, standing height - the spot itself if there is none */
+    private BlockPos shoreNear(State own, BlockPos spot) {
+        Level level = this.ship.level();
+        double dx = spot.getX() + 0.5D - own.x(), dz = spot.getZ() + 0.5D - own.z(), length = Math.hypot(dx, dz);
+        for (double d = 0.0D; d <= length; d += 1.0D) {
+            int x = Mth.floor(own.x() + dx / Math.max(1.0E-3D, length) * d), z = Mth.floor(own.z() + dz / Math.max(1.0E-3D, length) * d);
+            if (isLand(level, x, z)) return new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z), z);
+        }
+        return spot;
+    }
+
+    /** L3, L4: everyone aboard goes ashore - to the spot if her guns reach it, else to the shore next to her. */
+    private void landByOrder(BlockPos order, State own) {
+        this.landingOrder = order;
+        List<AbstractRecruitEntity> troops = this.aboard();
+        if (troops.isEmpty()) return;
+        double reach = this.captain.getShouldRanged() && this.hasGunsAndAmmo() ? this.engageRange() : 0.0D;
+        boolean cover = Math.hypot(order.getX() + 0.5D - own.x(), order.getZ() + 0.5D - own.z()) <= reach;
+        BlockPos spot = cover ? order : this.shoreNear(own, order);
+        this.sendAshore(troops, spot, null, false);
+        String name = this.captain.getName().getString();
+        this.tell(cover
+                ? Component.translatableWithFallback("chat.recruits.text.captain_land_cover",
+                        "%s: %s soldiers go ashore at %s, %s, %s - we cover them from the ship.", name, troops.size(), spot.getX(), spot.getY(), spot.getZ())
+                : Component.translatableWithFallback("chat.recruits.text.captain_land_shore",
+                        "%s: %s soldiers go ashore. The spot is beyond our guns, they hold at the shore next to the ship.", name, troops.size()));
+    }
+
+    /** K7: the nearest enemies on land within LAND_CLOSE of her hull, if she has soldiers aboard for them - null otherwise. */
+    @Nullable
+    private Contact closeLandContact(State own) {
+        if (this.captain.getState() == 3 || this.meleeAboard().isEmpty()) return null;
+        Level level = this.ship.level();
+        Contact best = null;
+        double bestDistance = LAND_CLOSE + this.profile.length / 2.0D;
+        for (Contact contact : this.warContacts) {
+            if (contact.isShip() || contact.sinking() || contact.entity().isInWater()) continue;
+            if (!isLand(level, contact.entity().getBlockX(), contact.entity().getBlockZ())) continue;
+            double distance = contact.distanceTo(own.x(), own.z());
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = contact;
+            }
+        }
+        return best;
+    }
+
+    /** K7: the soldiers who fight hand to hand go ashore against them. */
+    private void landAgainst(Contact contact) {
+        List<AbstractRecruitEntity> troops = this.meleeAboard();
+        if (troops.isEmpty()) return;
+        LivingEntity first = null;
+        for (Entity person : contact.people()) {
+            if (person instanceof LivingEntity living && living.isAlive()) {
+                first = living;
+                break;
+            }
+        }
+        this.sendAshore(troops, contact.entity().blockPosition(), first, true);
+        this.tell(Component.translatableWithFallback("chat.recruits.text.captain_land_fight",
+                "%s: Enemies at the shore - %s soldiers go ashore against them.", this.captain.getName().getString(), troops.size()));
+    }
+
+    private void sendAshore(List<AbstractRecruitEntity> troops, BlockPos spot, @Nullable LivingEntity enemy, boolean fight) {
+        RecruitCommanderUtil.setRecruitsDismount(troops);
+        Vec3 hold = Vec3.atBottomCenterOf(spot);
+        for (AbstractRecruitEntity recruit : troops) {
+            recruit.setHoldPos(hold);
+            recruit.setFollowState(3); // to the spot and hold it
+            if (enemy != null && recruit.canAttack(enemy)) recruit.setTarget(enemy);
+            this.ashore.add(recruit.getUUID());
+        }
+        this.landedForFight = fight;
+        this.landingStation = new Vec3(this.ship.getX(), 0.0D, this.ship.getZ());
+        this.landQuietSince = this.captain.tickCount;
+        this.reboardSince = -1;
+    }
+
+    /** L5: an enemy near the soldiers ashore - one they fight, or a contact within ASHORE_WATCH of them. */
+    private boolean enemiesNearAshore() {
+        List<AbstractRecruitEntity> troops = this.resolve(this.ashore);
+        for (AbstractRecruitEntity recruit : troops) {
+            LivingEntity enemy = recruit.getTarget();
+            if (enemy != null && enemy.isAlive()) return true;
+        }
+        for (Contact contact : this.warContacts) {
+            if (contact.isShip()) continue;
+            for (AbstractRecruitEntity recruit : troops) {
+                if (recruit.distanceToSqr(contact.x(), contact.y(), contact.z()) <= ASHORE_WATCH * ASHORE_WATCH) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Back aboard - she waits for them where they went ashore, until every living one is back. */
+    private void callAboard() {
+        this.reboardSince = this.captain.tickCount;
+        this.mountOrderedAt = this.captain.tickCount - REMOUNT; // at once
+        this.waitForReboard();
+        this.tell(Component.translatableWithFallback("chat.recruits.text.captain_reboard", "%s: Soldiers, back aboard!",
+                this.captain.getName().getString()));
+    }
+
+    private void waitForReboard() {
+        int now = this.captain.tickCount;
+        List<AbstractRecruitEntity> waiting = new ArrayList<>();
+        List<AbstractRecruitEntity> aboard = new ArrayList<>();
+        for (AbstractRecruitEntity recruit : this.resolve(this.ashore)) {
+            if (recruit.getVehicle() == this.ship) aboard.add(recruit);
+            else waiting.add(recruit);
+        }
+        if (!aboard.isEmpty()) {
+            // with him again, as before they went
+            RecruitCommanderUtil.setRecruitsFollow(aboard, this.captain.getUUID());
+            for (AbstractRecruitEntity recruit : aboard) this.ashore.remove(recruit.getUUID());
+        }
+        if (waiting.isEmpty()) {
+            this.forgetLanding();
+            return;
+        }
+        // she goes only once every living one is back (L5): those far off walk to the shore next to her first
+        if (now - this.mountOrderedAt < REMOUNT) return;
+        this.mountOrderedAt = now;
+        State own = stateOf(this.ship);
+        List<AbstractRecruitEntity> near = new ArrayList<>();
+        for (AbstractRecruitEntity recruit : waiting) {
+            if (recruit.distanceToSqr(this.ship) <= MOUNT_NEAR * MOUNT_NEAR) {
+                near.add(recruit);
+                continue;
+            }
+            recruit.setShouldMount(false);
+            recruit.setHoldPos(Vec3.atBottomCenterOf(this.shoreNear(own, recruit.blockPosition())));
+            recruit.setFollowState(3);
+        }
+        RecruitCommanderUtil.setRecruitsMount(near, this.ship.getUUID());
+    }
+
+    /**
+     * K7, K8, K11, K14: alongside - at most BOARD_REACH between the hulls - the soldiers step across onto free seats
+     * of the enemy ship and fight from there. A ship without a free seat is not boarded. Once nobody is left to fight
+     * on it, it sinks, or it takes too long, they step back - or, too far apart, are told to come back aboard.
+     */
+    private void boarding() {
+        int now = this.captain.tickCount;
+        this.boardFull.values().removeIf(until -> until <= now);
+        if (!this.boarders.isEmpty()) {
+            List<AbstractRecruitEntity> crew = this.resolve(this.boarders);
+            Contact on = this.boardTarget == null ? null : this.contactOf(this.boardTarget);
+            boolean over = crew.isEmpty() || on == null || on.sinking() || this.boardTarget == null || !this.boardTarget.isAlive()
+                    || now - this.boardSince > BOARDING_TIMEOUT;
+            if (!over) return;
+            List<AbstractRecruitEntity> swimming = new ArrayList<>();
+            for (AbstractRecruitEntity recruit : crew) {
+                if (recruit.getVehicle() == this.ship) continue;
+                recruit.stopRiding();
+                if (!recruit.startRiding(this.ship)) swimming.add(recruit);
+            }
+            RecruitCommanderUtil.setRecruitsMount(swimming, this.ship.getUUID());
+            this.boarders.clear();
+            this.boardTarget = null;
+            return;
+        }
+        Contact target = this.target;
+        if (target == null || !target.isShip() || target.sinking() || this.captain.getState() == 3 || this.gap(target) > BOARD_REACH) return;
+        if (this.isFull(target.entity())) return;
+        List<AbstractRecruitEntity> crew = this.meleeAboard();
+        if (crew.isEmpty()) return;
+        Entity enemy = target.entity();
+        for (AbstractRecruitEntity recruit : crew) {
+            recruit.stopRiding();
+            if (recruit.startRiding(enemy)) {
+                this.boarders.add(recruit.getUUID());
+                continue;
+            }
+            // no free seat left over there: the rest stays aboard
+            recruit.startRiding(this.ship);
+            this.boardFull.put(enemy.getId(), now + BOARD_FULL);
+            break;
+        }
+        if (this.boarders.isEmpty()) return;
+        this.boardTarget = enemy;
+        this.boardSince = now;
+    }
+
+    /** A retreat: whoever is ashore or across stays there. */
+    private void leaveTroops() {
+        int left = (this.handedOver ? 0 : this.resolve(this.ashore).size()) + this.resolve(this.boarders).size();
+        if (left > 0) {
+            this.tell(Component.translatableWithFallback("chat.recruits.text.captain_troops_left",
+                    "%s: We have to go - %s soldiers stay behind.", this.captain.getName().getString(), left));
+        }
+        this.forgetTroops();
+    }
+
+    private void forgetTroops() {
+        if (!this.handedOver) this.forgetLanding(); // handed over: they stay with the one they follow until called back
+        this.boarders.clear();
+        this.boardTarget = null;
+    }
+
+    private void forgetLanding() {
+        this.handedOver = false;
+        this.ashore.clear();
+        this.landedForFight = false;
+        this.landingStation = null;
+        this.reboardSince = -1;
+    }
+
+    /** His soldiers aboard her, the captain not counted. */
+    private List<AbstractRecruitEntity> aboard() {
+        List<AbstractRecruitEntity> list = new ArrayList<>();
+        if (this.captain.army == null) return list;
+        for (AbstractRecruitEntity recruit : this.captain.army.getAllRecruitUnits()) {
+            if (recruit != this.captain && recruit.isAlive() && recruit.getVehicle() == this.ship) list.add(recruit);
+        }
+        return list;
+    }
+
+    /** Those aboard who fight hand to hand - the bowmen stay and shoot. */
+    private List<AbstractRecruitEntity> meleeAboard() {
+        List<AbstractRecruitEntity> list = this.aboard();
+        list.removeIf(NPCArmy::isRanged);
+        return list;
+    }
+
+    /** K2: a bowman aboard with arrows. */
+    private boolean bowmenWithArrows() {
+        for (AbstractRecruitEntity recruit : this.aboard()) {
+            if (!NPCArmy.isRanged(recruit)) continue;
+            Container pack = recruit.getInventory();
+            for (int i = 0; i < pack.getContainerSize(); i++) {
+                if (pack.getItem(i).is(ItemTags.ARROWS)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** The living ones of his army with these ids. */
+    private List<AbstractRecruitEntity> resolve(List<UUID> ids) {
+        List<AbstractRecruitEntity> list = new ArrayList<>();
+        if (ids.isEmpty() || this.captain.army == null) return list;
+        for (AbstractRecruitEntity recruit : this.captain.army.getAllRecruitUnits()) {
+            if (recruit.isAlive() && ids.contains(recruit.getUUID())) list.add(recruit);
+        }
+        return list;
+    }
+
     /* ============================== retreat ================================== */
 
     private void startRetreat(Reason reason) {
+        this.leaveTroops();
         this.retreat = reason;
         this.fighting = false;
         this.fightStart = null;
@@ -979,7 +1520,10 @@ public final class CaptainShipController {
             this.captain.setUpkeepTimer(0);
             this.captain.forcedUpkeep = true;
             RecruitCommanderUtil.setRecruitsDismount(crew);
-            if (this.captain.getUpkeepPos() != null) RecruitCommanderUtil.setRecruitsUpkeep(crew, this.captain.getUpkeepPos(), this.captain.getUpkeepUUID());
+            // a chest or a storage of Workers (an entity): the crew takes from the same upkeep as he does
+            if (this.captain.getUpkeepPos() != null || this.captain.getUpkeepUUID() != null) {
+                RecruitCommanderUtil.setRecruitsUpkeep(crew, this.captain.getUpkeepPos(), this.captain.getUpkeepUUID());
+            }
         } else if (next == Step.REPAIR) {
             this.crewWaitSince = -1;
             Entity ship = this.harbourShip();
@@ -1058,6 +1602,40 @@ public final class CaptainShipController {
         this.enter(Mode.HOMEWARD);
         this.debug("homeward, trail has " + this.trail.size() + " points");
         return true;
+    }
+
+    /**
+     * The way home as corners x, z, ... - from her along the trail back to the harbour, for a journey on out of the
+     * world (see CaptainEntity#missionTravelTarget). Null without a harbour or trail.
+     */
+    @Nullable
+    public int[] wayHome(double x, double z) {
+        BlockPos harbour = this.captain.getHarbourPos();
+        if (harbour == null || this.trail.isEmpty()) return null;
+        int from = this.homeIndex;
+        if (from < 0 || from >= this.trail.size()) {
+            double best = Double.MAX_VALUE;
+            for (int i = 0; i < this.trail.size(); i++) {
+                double dx = this.trail.get(i).getX() + 0.5D - x, dz = this.trail.get(i).getZ() + 0.5D - z;
+                if (dx * dx + dz * dz < best) {
+                    best = dx * dx + dz * dz;
+                    from = i;
+                }
+            }
+        }
+        int[] way = new int[(from + 2) * 2];
+        way[0] = Mth.floor(x);
+        way[1] = Mth.floor(z);
+        for (int i = from, at = 2; i >= 0; i--, at += 2) {
+            way[at] = this.trail.get(i).getX();
+            way[at + 1] = this.trail.get(i).getZ();
+        }
+        return way;
+    }
+
+    /** Back in the world after a journey out of it: the way home goes on from the trail point nearest to her. */
+    public void onTravelResumed() {
+        this.homeIndex = -1;
     }
 
     /** One step of the way home: from the trail point nearest to her through the points backwards, then station in the harbour. */
@@ -1258,6 +1836,7 @@ public final class CaptainShipController {
     private void reportSinking() {
         if (this.ship.getUUID().equals(this.sinkingShip)) return;
         this.sinkingShip = this.ship.getUUID();
+        this.sunk = true;
         this.tell(Component.translatable("chat.recruits.text.captain_sinking", this.captain.getName().getString(),
                 this.ship.getBlockX(), this.ship.getBlockY(), this.ship.getBlockZ()));
     }
@@ -1453,6 +2032,10 @@ public final class CaptainShipController {
     @Nullable
     private Goal goalFor(State own) {
         boolean calm = this.isFuzing(this.captain.tickCount);
+        // her soldiers are coming back aboard: she waits where they went ashore (L5)
+        if (this.reboardSince >= 0 && this.landingStation != null && this.retreat == null && this.mode != Mode.HARBOUR && this.mode != Mode.HOMEWARD) {
+            return new Goal(this.landingStation.x, this.landingStation.z, Float.NaN, true, 0.0F, this.stationDeadZone(), calm);
+        }
         return switch (this.mode) {
             case HARBOUR -> null;
             case HOMEWARD -> this.homeGoal(own);
@@ -1472,9 +2055,10 @@ public final class CaptainShipController {
                     }
                     // she follows as ever, and lies broadside on while he lies still
                     case FOLLOW -> this.ordersGoal(broadsideHeading(own.x(), own.z(), this.mark.x(), this.mark.z(), this.fightSide(own)), calm);
+                    case BOARD -> this.target == null ? this.ordersGoal(Float.NaN, false) : this.boardGoal(own, calm);
                 };
             }
-            default -> this.ordersGoal(Float.NaN, false);
+            default -> this.gathering != null ? this.gatherGoal() : this.ordersGoal(Float.NaN, false);
         };
     }
 
@@ -1494,7 +2078,15 @@ public final class CaptainShipController {
         int now = this.captain.tickCount;
         double dx = own.x() - mark.x(), dz = own.z() - mark.z(), distance = Math.max(1.0E-3D, Math.hypot(dx, dz)), range = this.range();
         boolean starboard = this.fightSide(own);
-        if (this.target.isShip() && this.profile.canMakeWay() && now >= this.lieToUntil) {
+        // guns ashore (L2): keep moving - to and fro along them, broadside on, and fire back
+        if (this.target.kind() == Kind.SIEGE_WEAPON && this.profile.canMakeWay() && now >= this.lieToUntil && distance <= range * CIRCLE_WITHIN) {
+            Goal run = this.shuttle(own, mark, distance, range, calm);
+            if (run != null) return run;
+            this.lieToUntil = now + LIE_TO;
+            this.debug("no room to run to and fro - lying to");
+        }
+        boolean circle = this.target.isShip() || this.target.kind() == Kind.SIEGE_WEAPON;
+        if (circle && this.profile.canMakeWay() && now >= this.lieToUntil) {
             if (distance > range * (this.circling ? CIRCLE_LOST : CIRCLE_WITHIN)) {
                 this.circling = false;
                 double x = mark.x() + dx / distance * range, z = mark.z() + dz / distance * range;
@@ -1525,11 +2117,46 @@ public final class CaptainShipController {
         return new Goal(x, z, broadsideHeading(x, z, mark.x(), mark.z(), starboard), true, 0.0F, this.stationDeadZone(), calm);
     }
 
+    /**
+     * L2: runs along the guns ashore, the target abeam and the bow a little in or out to keep R - after
+     * SHUTTLE_TICKS, or with no water ahead, she turns and runs back with the other side towards them.
+     * @return null without water to run in either way
+     */
+    @Nullable
+    private Goal shuttle(State own, Mark mark, double distance, double range, boolean calm) {
+        int now = this.captain.tickCount;
+        int of = this.target.entity().getId();
+        if (of != this.shuttleOf) {
+            this.shuttleOf = of;
+            this.shuttleStarboard = this.fightSide(own);
+            this.shuttleSince = now;
+        } else if (now - this.shuttleSince >= SHUTTLE_TICKS) {
+            this.shuttleStarboard = !this.shuttleStarboard;
+            this.shuttleSince = now;
+        }
+        float in = (float) Mth.clamp((distance - range) / range * 90.0D, -60.0D, 45.0D);
+        float speed = this.profile.maxSpeedNow() * CIRCLE_SPEED;
+        double room = this.profile.stoppingDistance(speed) + 1.5D * this.profile.length;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            boolean starboard = this.shuttleStarboard;
+            float abeam = broadsideHeading(own.x(), own.z(), mark.x(), mark.z(), starboard);
+            float heading = wrap(starboard ? abeam + in : abeam - in);
+            if (ShipPathfinder.isWaterAhead(this.ship, this.profile, forward(heading), room)) return Goal.course(heading, speed, calm);
+            this.shuttleStarboard = !starboard; // no water that way: back the other way
+            this.shuttleSince = now;
+        }
+        return null;
+    }
+
     /** @return the sail position the commands set (move, hold, follow, protect, patrol, wander), or null */
     @Nullable
     private Goal ordersGoal(float heading, boolean calm) {
         Goal astern = this.followGoal(heading, calm);
         if (astern != null) return astern;
+        // a mission: to its spot off the claim, sailed through - she does not lie there (B1)
+        if (this.missionPoint != null && !this.onPatrol()) {
+            return new Goal(this.missionPoint.getX() + 0.5D, this.missionPoint.getZ() + 0.5D, heading, false, 0.0F, this.deadZone(), calm);
+        }
         BlockPos goal = this.captain.getSailPos();
         if (goal == null) return null;
         // a patrol waypoint the route bends little at: sailed through, not stopped at
@@ -1648,6 +2275,8 @@ public final class CaptainShipController {
 
     /** @return R: 0.8 x the effective distance of the ammo; troops ashore from beyond their reach */
     private double range() {
+        // only her bowmen can shoot: within their reach
+        if (!this.hasGunsAndAmmo()) return BOW_RANGE;
         ShipProfile.Gun gun = ShipProfile.gun(this.ammo, this.profile.fineGrain());
         double range = (gun != null ? gun.effectiveRange() : 45.0D) * RANGE_SHARE;
         if (this.target != null && !this.target.isShip()) {
@@ -1665,6 +2294,209 @@ public final class CaptainShipController {
 
     private boolean isOpenWater(double x, double z) {
         return ShipPathfinder.isOpenWater(this.ship, this.profile, x, z, this.profile.beam / 2.0D + 1.0D);
+    }
+
+    /* ============================== gathering ================================= */
+    /*
+     * Quiet - no enemy about, nothing fired at her - on a patrol or wandering
+     * freely, she makes for what floats about within GATHER_RADIUS:
+     * <pre>
+     * a friendly recruit in deep water   alongside him, then he is taken aboard (a free seat) - first, he may drown
+     * a wreck with something left in it  within LOOT_REACH of it, then its hold slot by slot and its guns one by
+     *                                    one into her own hold, the rest into the captain's pack - nobody goes over
+     * </pre>
+     * Whatever she cannot get to in GATHER_TIMEOUT, or her hull cannot reach,
+     * is left alone for GATHER_SKIP; a full hold or no free seat pauses that
+     * kind of gathering. An enemy, an order or the end of the patrol ends it
+     * at once - the route goes on where it was.
+     */
+
+    /** @return true while she may go gathering: quiet, in ORDERS, on a patrol or wandering freely */
+    private boolean mayGather() {
+        int now = this.captain.tickCount;
+        if (this.mode != Mode.ORDERS || this.retreat != null || this.target != null || this.fighting || this.faceTicks > 0) return false;
+        if (now - this.lastContact <= CALM || now - this.lastHit < UNDER_FIRE) return false;
+        if (this.onPatrol()) return this.captain.getLeaderState() != AbstractLeaderEntity.State.ATTACKING;
+        return this.captain.getFollowState() == 0; // wander freely
+    }
+
+    /** The nearest recruit in need first, else the nearest wreck worth clearing. */
+    private void lookForGathering() {
+        int now = this.captain.tickCount;
+        this.gatherLooked = now;
+        this.gatherSkip.values().removeIf(until -> until <= now);
+        AABB around = this.ship.getBoundingBox().inflate(GATHER_RADIUS, 16.0D, GATHER_RADIUS);
+        Entity best = null;
+        if (now >= this.seatsFullUntil) {
+            for (AbstractRecruitEntity recruit : this.ship.level().getEntitiesOfClass(AbstractRecruitEntity.class, around, this::needsPickingUp)) {
+                if (best == null || recruit.distanceToSqr(this.ship) < best.distanceToSqr(this.ship)) best = recruit;
+            }
+        }
+        boolean wreck = false;
+        if (best == null && now >= this.holdFullUntil) {
+            for (Boat other : this.ship.level().getEntitiesOfClass(Boat.class, around, this::worthClearing)) {
+                if (best == null || other.distanceToSqr(this.ship) < best.distanceToSqr(this.ship)) best = other;
+            }
+            wreck = true;
+        }
+        if (best == null) return;
+        this.gathering = best;
+        this.gatherWreck = wreck;
+        this.gatherSince = this.gatherNext = now;
+        this.lootedStacks = this.lootedCannons = 0;
+        this.debug((wreck ? "making for the wreck " : "picking up ") + best.getName().getString());
+    }
+
+    /** @return true for a recruit of the owner or of an allied side swimming in water at least two blocks deep */
+    private boolean needsPickingUp(AbstractRecruitEntity recruit) {
+        if (recruit == this.captain || !recruit.isAlive() || recruit.getVehicle() != null || !recruit.isInWater()) return false;
+        if (this.gatherSkip.containsKey(recruit.getUUID())) return false;
+        // his own soldiers on their way ashore or across to a ship - not when called back
+        if (this.boarders.contains(recruit.getUUID()) || (this.reboardSince < 0 && this.ashore.contains(recruit.getUUID()))) return false;
+        if (!recruit.level().getFluidState(recruit.blockPosition().below()).is(FluidTags.WATER)) return false; // wading ashore
+        UUID owner = this.captain.getOwnerUUID();
+        if (owner != null && owner.equals(recruit.getOwnerUUID())) return true;
+        return this.captain.getTeam() != null && recruit.getTeam() != null && this.captain.isAlliedTo(recruit);
+    }
+
+    /** @return true for a wreck with something left in its hold or on its gun carriages */
+    private boolean worthClearing(Boat other) {
+        if (other == this.ship || !other.isAlive() || this.gatherSkip.containsKey(other.getUUID())) return false;
+        if (!SmallShipsBridge.isShip(other) || !SmallShipsBridge.getCondition(other).getBoolean("Sunken")) return false;
+        return (other instanceof Container hold && !hold.isEmpty()) || SmallShipsBridge.countCannons(other) > 0;
+    }
+
+    /** A wreck: lie within LOOT_REACH of it. A recruit: alongside him. */
+    private Goal gatherGoal() {
+        Entity it = this.gathering;
+        float zone = this.gatherWreck ? (float) LOOT_REACH - 4.0F : this.profile.length / 2.0F + 1.0F;
+        return new Goal(it.getX(), it.getZ(), Float.NaN, true, 0.0F, zone, false);
+    }
+
+    /** Every LOOT_STACK ticks while she gathers: on her way there until close enough, then the work itself. */
+    private void gather() {
+        int now = this.captain.tickCount;
+        Entity it = this.gathering;
+        boolean gone = !it.isAlive() || it.level() != this.ship.level()
+                || (this.gatherWreck ? !this.worthClearing((Boat) it) : !this.needsPickingUp((AbstractRecruitEntity) it));
+        if (gone) {
+            this.finishGather();
+            return;
+        }
+        double distance = Math.hypot(it.getX() - this.ship.getX(), it.getZ() - this.ship.getZ());
+        double reach = this.gatherWreck ? LOOT_REACH : this.profile.length / 2.0D + PICK_UP_REACH;
+        if (distance > reach || (!this.gatherWreck && Math.abs(it.getY() - this.ship.getY()) > 4.0D)) {
+            boolean outOfReach = this.noWay && this.goalUnreachable && Math.hypot(this.unreachableX - it.getX(), this.unreachableZ - it.getZ()) < 4.0D;
+            if (outOfReach || now - this.gatherSince > GATHER_TIMEOUT) {
+                this.debug("cannot get at " + it.getName().getString() + " - leaving it");
+                this.gatherSkip.put(it.getUUID(), now + GATHER_SKIP);
+                this.endGather();
+            }
+            return;
+        }
+        if (now < this.gatherNext) return;
+        if (!this.gatherWreck) {
+            if (!it.startRiding(this.ship)) { // no free seat: no more until one is
+                this.seatsFullUntil = now + GATHER_PAUSE;
+                this.debug("no seat free for " + it.getName().getString());
+            }
+            this.endGather();
+            return;
+        }
+        int took = this.lootOne(it);
+        this.gatherNext = now + (took == 2 ? LOOT_CANNON : LOOT_STACK);
+        if (took < 0) { // her hold and his pack are full
+            this.holdFullUntil = now + GATHER_PAUSE;
+            this.debug("hold full - leaving the rest of " + it.getName().getString());
+            this.finishGather();
+        }
+    }
+
+    /**
+     * One step of clearing a wreck: the first slot of its hold that has
+     * anything, else one of its guns.
+     *
+     * @return 1 a slot taken, 2 a gun, 0 nothing left, -1 no room for it
+     */
+    private int lootOne(Entity wreck) {
+        if (wreck instanceof Container hold) {
+            for (int slot = 0; slot < hold.getContainerSize(); slot++) {
+                ItemStack stack = hold.getItem(slot);
+                if (stack.isEmpty()) continue;
+                ItemStack rest = this.stow(stack.copy());
+                if (rest.getCount() == stack.getCount()) continue; // this one does not fit - maybe another does
+                hold.setItem(slot, rest);
+                hold.setChanged();
+                this.lootedStacks++;
+                return 1;
+            }
+            if (!hold.isEmpty()) return -1;
+        }
+        if (SmallShipsBridge.countCannons(wreck) <= 0) return 0;
+        ItemStack gun = SmallShipsBridge.getCannonItem();
+        if (gun == null || !this.hasRoomFor(gun)) return -1;
+        if (!SmallShipsBridge.removeCannon(wreck)) return 0;
+        this.stow(gun);
+        this.lootedCannons++;
+        return 2;
+    }
+
+    /** @return what did not fit - into her own hold first, then the captain's pack (never into his armour or hands) */
+    private ItemStack stow(ItemStack stack) {
+        if (this.ship instanceof Container hold) stack = insert(hold, stack, 0);
+        if (!stack.isEmpty()) stack = insert(this.captain.getInventory(), stack, 6);
+        return stack;
+    }
+
+    private boolean hasRoomFor(ItemStack stack) {
+        return (this.ship instanceof Container hold && hasRoom(hold, stack, 0)) || hasRoom(this.captain.getInventory(), stack, 6);
+    }
+
+    /** Fills stacks of the same item first, then empty slots, from slot first on. @return what did not fit */
+    private static ItemStack insert(Container container, ItemStack stack, int first) {
+        for (int pass = 0; pass < 2 && !stack.isEmpty(); pass++) {
+            for (int slot = first; slot < container.getContainerSize() && !stack.isEmpty(); slot++) {
+                if (!container.canPlaceItem(slot, stack)) continue;
+                ItemStack in = container.getItem(slot);
+                int limit = Math.min(container.getMaxStackSize(), stack.getMaxStackSize());
+                if (pass == 0 && !in.isEmpty() && ItemStack.isSameItemSameTags(in, stack) && in.getCount() < limit) {
+                    int move = Math.min(stack.getCount(), limit - in.getCount());
+                    in.grow(move);
+                    stack.shrink(move);
+                } else if (pass == 1 && in.isEmpty()) {
+                    container.setItem(slot, stack.split(Math.min(stack.getCount(), limit)));
+                }
+            }
+        }
+        container.setChanged();
+        return stack;
+    }
+
+    private static boolean hasRoom(Container container, ItemStack stack, int first) {
+        for (int slot = first; slot < container.getContainerSize(); slot++) {
+            if (!container.canPlaceItem(slot, stack)) continue;
+            ItemStack in = container.getItem(slot);
+            if (in.isEmpty() || (ItemStack.isSameItemSameTags(in, stack) && in.getCount() < Math.min(container.getMaxStackSize(), in.getMaxStackSize()))) return true;
+        }
+        return false;
+    }
+
+    /** Done with it: a cleared wreck is reported and left alone from now on. */
+    private void finishGather() {
+        Entity it = this.gathering;
+        if (it != null && this.gatherWreck && this.lootedStacks + this.lootedCannons > 0) {
+            this.gatherSkip.put(it.getUUID(), this.captain.tickCount + GATHER_SKIP);
+            this.tell(Component.translatable("chat.recruits.text.captain_salvaged", this.captain.getName().getString(),
+                    this.lootedStacks, this.lootedCannons));
+        }
+        this.endGather();
+    }
+
+    private void endGather() {
+        if (this.gathering == null) return;
+        this.gathering = null;
+        this.lootedStacks = this.lootedCannons = 0;
+        this.clearWay(); // back to the route or wherever she was wandering to
     }
 
     /* =============================== the helm ================================= */
@@ -1762,12 +2594,14 @@ public final class CaptainShipController {
 
     /** Not at the helm any more: the fight is off, a retreat and the harbour routine go on. */
     private void leaveHelm() {
+        this.forgetTroops();
         this.fighting = false;
         this.fightStart = null;
         this.target = null;
         this.mark = null;
         if (this.mode == Mode.FIGHT) this.enter(Mode.ORDERS);
         this.contacts = this.warContacts = List.of();
+        this.endGather();
         this.fired[0] = this.fired[1] = Integer.MIN_VALUE / 2;
         this.laidPitch[0] = this.laidPitch[1] = this.laidRotation[0] = this.laidRotation[1] = Float.NaN;
         this.ammoSet = false;

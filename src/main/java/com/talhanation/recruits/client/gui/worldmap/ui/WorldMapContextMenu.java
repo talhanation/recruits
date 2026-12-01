@@ -8,6 +8,7 @@ import com.talhanation.recruits.client.gui.worldmap.claim.ClaimEditScreen;
 import com.talhanation.recruits.client.gui.worldmap.claim.WorldMapClaimIndex;
 import com.talhanation.recruits.network.MessageTeleportPlayer;
 import com.talhanation.recruits.network.MessageUpdateClaim;
+import com.talhanation.recruits.world.RecruitsClaim;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
@@ -17,6 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 public class WorldMapContextMenu {
@@ -83,6 +85,24 @@ public class WorldMapContextMenu {
                 tags(TAG_BUFFER_ZONE, TAG_CLAIM_SCAN),
                 this.worldMapScreen::getClaimChunkDisabledReason
         );
+        // the chunk lies between two or more own claims: one entry per claim, so one can choose
+        expandLastEntry(screen -> {
+            List<RecruitsClaim> claims = screen.getOwnNeighborClaims();
+            List<ContextMenuEntry> perClaim = new ArrayList<>();
+            if (claims.size() < 2) return perClaim;
+            for (RecruitsClaim claim : claims) {
+                perClaim.add(new ContextMenuEntry(
+                        Component.translatableWithFallback("gui.recruits.map.claim_chunk_for", "Claim chunk: %s", claim.getName()),
+                        screen::canShowClaimChunkEntry,
+                        () -> screen.canExecuteClaimChunkEntry(claim),
+                        target -> target.claimChunk(claim),
+                        itemStackClaimChunk,
+                        tags(TAG_BUFFER_ZONE, TAG_CLAIM_SCAN),
+                        () -> screen.getClaimChunkDisabledReason(claim),
+                        null));
+            }
+            return perClaim;
+        });
 
         addEntry(TEXT_CLAIM_AREA,
                 this.worldMapScreen::canShowClaimAreaEntry,
@@ -175,7 +195,7 @@ public class WorldMapContextMenu {
         );
 
         addEntry(TEXT_TELEPORT_ADMIN,
-                worldMapScreen::isPlayerAdminAndCreative,
+                worldMapScreen::canTeleport,
                 (screen) -> Main.SIMPLE_CHANNEL.sendToServer(new MessageTeleportPlayer(screen.getClickedBlockPos())),
                 TAG_ADMIN
         );
@@ -205,7 +225,18 @@ public class WorldMapContextMenu {
                 action,
                 itemStack,
                 tag,
-                disabledReason));
+                disabledReason,
+                null));
+    }
+
+    /**
+     * The last added entry may become several when the menu opens: if the function returns entries, they are shown
+     * in its place, otherwise the entry itself.
+     */
+    private void expandLastEntry(Function<WorldMapScreen, List<ContextMenuEntry>> expand) {
+        ContextMenuEntry last = entries.remove(entries.size() - 1);
+        entries.add(new ContextMenuEntry(last.text(), last.visibleCondition(), last.enabledCondition(), last.action(),
+                last.stack(), last.tag(), last.disabledReasonSupplier(), expand));
     }
 
     public void addEntry(Component text, BooleanSupplier condition, Consumer<WorldMapScreen> action, String tag) {
@@ -277,7 +308,15 @@ public class WorldMapContextMenu {
                 textColor = hovered ? 0xFFFFFF : 0xCCCCCC;
             }
 
-            guiGraphics.drawString(screen.getMinecraft().font, entry.text(), x + 8, entryY + 6, textColor);
+            // long claim names are cut so they do not run under the price
+            int textSpace = width - 8 - (entry.stack.isEmpty() ? 4 : 24);
+            net.minecraft.client.gui.Font font = screen.getMinecraft().font;
+            if (font.width(entry.text()) > textSpace) {
+                String cut = font.plainSubstrByWidth(entry.text().getString(), textSpace - font.width("...")) + "...";
+                guiGraphics.drawString(font, cut, x + 8, entryY + 6, textColor);
+            } else {
+                guiGraphics.drawString(font, entry.text(), x + 8, entryY + 6, textColor);
+            }
 
             if (!entry.stack.isEmpty()) {
                 guiGraphics.renderFakeItem(entry.stack, x + width - 20, entryY + 1);
@@ -320,9 +359,13 @@ public class WorldMapContextMenu {
         visibleEntries.clear();
         visibleEntryEnabled.clear();
         for (ContextMenuEntry entry : entries) {
-            if (entry.shouldShow(screen)) {
-                visibleEntries.add(entry);
-                visibleEntryEnabled.add(entry.isEnabled(screen));
+            if (!entry.shouldShow(screen)) continue;
+            List<ContextMenuEntry> expanded = entry.expand() == null ? List.of() : entry.expand().apply(screen);
+            if (expanded.isEmpty()) expanded = List.of(entry);
+            for (ContextMenuEntry shown : expanded) {
+                if (shown != entry && !shown.shouldShow(screen)) continue;
+                visibleEntries.add(shown);
+                visibleEntryEnabled.add(shown.isEnabled(screen));
             }
         }
     }
@@ -371,7 +414,8 @@ public class WorldMapContextMenu {
             Consumer<WorldMapScreen> action,
             ItemStack stack,
             String tag,
-            Supplier<Component> disabledReasonSupplier) {
+            Supplier<Component> disabledReasonSupplier,
+            Function<WorldMapScreen, List<ContextMenuEntry>> expand) {
         public String getTag() { return tag == null ? "" : tag; }
         public boolean hasTag(String expectedTag) { return containsTag(tag, expectedTag); }
         public boolean shouldShow(WorldMapScreen screen) { return visibleCondition.getAsBoolean(); }

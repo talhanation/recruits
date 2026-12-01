@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.world.level.ChunkPos;
 
 import javax.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.List;
 
 public final class WorldMapClaimIndex {
@@ -53,6 +54,22 @@ public final class WorldMapClaimIndex {
         claim = CLAIM_BY_CHUNK.get(chunkKey(chunk.x, chunk.z + 1));
         if (claim != null) return claim;
         return CLAIM_BY_CHUNK.get(chunkKey(chunk.x, chunk.z - 1));
+    }
+
+    /** All claims that touch the chunk on one of its four sides, each once (east, west, south, north). */
+    public static List<RecruitsClaim> getNeighborClaims(ChunkPos chunk) {
+        List<RecruitsClaim> claims = new ArrayList<>(4);
+        if (chunk == null) return claims;
+        ensureFresh();
+        addOnce(claims, CLAIM_BY_CHUNK.get(chunkKey(chunk.x + 1, chunk.z)));
+        addOnce(claims, CLAIM_BY_CHUNK.get(chunkKey(chunk.x - 1, chunk.z)));
+        addOnce(claims, CLAIM_BY_CHUNK.get(chunkKey(chunk.x, chunk.z + 1)));
+        addOnce(claims, CLAIM_BY_CHUNK.get(chunkKey(chunk.x, chunk.z - 1)));
+        return claims;
+    }
+
+    private static void addOnce(List<RecruitsClaim> claims, @Nullable RecruitsClaim claim) {
+        if (claim != null && !claims.contains(claim)) claims.add(claim);
     }
 
     public static long chunkKey(ChunkPos chunk) {

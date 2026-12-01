@@ -149,6 +149,8 @@ public class RecruitsGroupsManager {
         for(RecruitsGroup group : getPlayerGroups(player)){
             RecruitsGroup copy = group.copy();
             copy.setUUID(group.getUUID());
+            // the command screen shows a group with a leader as his, see CommandScreen
+            copy.leaderUUID = group.leaderUUID;
 
             list.add(copy);
         }

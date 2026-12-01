@@ -44,6 +44,14 @@ public interface IGovernorModule {
     default void onDailyCheck(GovernorContext ctx) {
     }
 
+    /**
+     * The claim is loaded for the daily term of an unloaded claim ({@code GovernorDayLoader}). True keeps it loaded
+     * a little longer (e.g. the module still books what it simulated), at most until the term ends.
+     */
+    default boolean isBusy(GovernorContext ctx) {
+        return false;
+    }
+
     /** Once per in-game day for a claim whose Governor is not loaded. Not called yet. */
     default void onSimulatedDay(GovernorContext ctx) {
     }
@@ -54,6 +62,13 @@ public interface IGovernorModule {
 
     /** The Governor of the claim was unloaded (take a snapshot of chests and treasury). Not called yet. */
     default void onClaimUnloaded(GovernorContext ctx) {
+    }
+
+    /**
+     * A siege of the claim began (true) or ended with the claim still held (false). Workers that work outside the
+     * walls should stop and go home while it lasts. Only with a loaded Governor.
+     */
+    default void onSiegeChanged(GovernorContext ctx, boolean underSiege) {
     }
 
     /** The claim was conquered. Runs before the Governor stops ruling; the claim already has its new owner. */
@@ -82,5 +97,20 @@ public interface IGovernorModule {
 
     /** Lines for the daily report, right after {@link #onDailyCheck}. */
     default void appendReport(GovernorContext ctx, GovernorReport report) {
+    }
+
+    /**
+     * What the claim needs and cannot get itself, for the delivery missions of its nobles: item id → amount.
+     * Put the ids the claim needs urgently (no one in the claim can make or buy them) into {@code urgent} as well;
+     * those offers stay a few days.
+     */
+    default void collectVillageNeeds(GovernorContext ctx, java.util.Map<ResourceLocation, Integer> needs, java.util.Set<ResourceLocation> urgent) {
+    }
+
+    /**
+     * What the claim keeps for its own projects (builds, workers, the crafter, its specialities): item id → amount.
+     * The Governor never gives these away for a mission of a noble.
+     */
+    default void collectReservedItems(GovernorContext ctx, java.util.Map<ResourceLocation, Integer> reserved) {
     }
 }

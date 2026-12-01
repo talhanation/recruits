@@ -3,6 +3,7 @@ package com.talhanation.recruits.config;
 import com.electronwill.nightconfig.core.file.CommentedFileConfig;
 import com.electronwill.nightconfig.core.io.WritingMode;
 import com.talhanation.recruits.entities.AbstractRecruitEntity;
+import com.talhanation.recruits.entities.ai.commander.battle.CommanderRisk;
 import net.minecraftforge.common.ForgeConfigSpec;
 import net.minecraftforge.event.level.ExplosionEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -56,9 +57,15 @@ public class RecruitsServerConfig {
     public static ForgeConfigSpec.IntValue GovernorMaxPatrols;
     public static ForgeConfigSpec.DoubleValue TravelSpeedOnFoot;
     public static ForgeConfigSpec.DoubleValue TravelSpeedMounted;
+    public static ForgeConfigSpec.DoubleValue TravelSpeedSiegeEngine;
     public static ForgeConfigSpec.DoubleValue TravelSpeedFactor;
+    public static ForgeConfigSpec.IntValue CommanderMissingTimeout;
+    public static ForgeConfigSpec.EnumValue<CommanderRisk> CommanderDefaultRisk;
+    public static ForgeConfigSpec.IntValue CommanderCampDistance;
+    public static ForgeConfigSpec.DoubleValue CommanderIntelNoise;
     public static ForgeConfigSpec.BooleanValue GovernorDayLoading;
     public static ForgeConfigSpec.IntValue GovernorDayMaxChunks;
+    public static ForgeConfigSpec.BooleanValue GovernorDayLog;
     public static ForgeConfigSpec.IntValue GovernorPatrolDwellTicks;
     public static ForgeConfigSpec.IntValue GovernorTaxPer10Inhabitants;
     public static ForgeConfigSpec.IntValue GovernorTaxReputationPenaltyLow;
@@ -107,7 +114,6 @@ public class RecruitsServerConfig {
     public static ForgeConfigSpec.IntValue MaxClaimChunks;
     public static ForgeConfigSpec.IntValue SiegeClaimsRecruitsAmount;
     public static ForgeConfigSpec.IntValue SiegeClaimsConquerTime;
-    public static ForgeConfigSpec.IntValue CaptainRetreatHullPercent;
     public static ForgeConfigSpec.IntValue CaptainChaseLeash;
     public static ForgeConfigSpec.IntValue CaptainAmmoReserveVolleys;
     public static ForgeConfigSpec.BooleanValue NobleVillagerNeedsVillagers;
@@ -117,6 +123,7 @@ public class RecruitsServerConfig {
     public static ForgeConfigSpec.IntValue NobleInhabitantsPerAdditional;
     public static ForgeConfigSpec.IntValue NobleMaxPerVillage;
     public static ForgeConfigSpec.BooleanValue NobleReputationEnabled;
+    public static ForgeConfigSpec.DoubleValue NobleCompanionTradeGrowth;
     public static ForgeConfigSpec.BooleanValue NobleQuestsEnabled;
     public static ForgeConfigSpec.BooleanValue AllowClaiming;
     public static ForgeConfigSpec.BooleanValue FogOfWarEnabled;
@@ -428,8 +435,8 @@ public class RecruitsServerConfig {
         NobleVillagerSpawn = BUILDER.comment("""
                         
                         Do villages elect Noble Villagers? Once per day at the villager meeting time (bell),
-                        an unemployed villager whose bed is in the village becomes noble, if the village has
-                        fewer nobles than its inhabitants allow (see NobleMinInhabitants).
+                        a villager of the village becomes noble (unemployed ones first, then nitwits, then the least
+                        experienced), if the village has fewer nobles than its inhabitants allow (see NobleMinInhabitants).
                         \t(takes effect after restart)
                         \tdefault: true""")
                 .worldRestart()
@@ -437,7 +444,8 @@ public class RecruitsServerConfig {
 
         NobleMinInhabitants = BUILDER.comment("""
                         
-                        Inhabitants (villagers with a bed in the village + nobles) needed for the first Noble Villager.
+                        The first Noble Villager comes with the inhabitant after this many (villagers with a bed in the
+                        village + nobles): with 7 the 8th inhabitant becomes noble.
                         \t(takes effect after restart)
                         \tdefault: 7""")
                 .worldRestart()
@@ -445,11 +453,12 @@ public class RecruitsServerConfig {
 
         NobleInhabitantsPerAdditional = BUILDER.comment("""
                         
-                        Additional inhabitants needed for each further Noble Villager in the same village.
+                        Every this many further inhabitants one more Noble Villager: with 7 / 7 the 8th, 15th, 22nd ...
+                        inhabitant becomes noble.
                         \t(takes effect after restart)
-                        \tdefault: 10""")
+                        \tdefault: 7""")
                 .worldRestart()
-                .defineInRange("NobleInhabitantsPerAdditional", 10, 1, 1000);
+                .defineInRange("NobleInhabitantsPerAdditional", 7, 1, 1000);
 
         NobleMaxPerVillage = BUILDER.comment("""
                         
@@ -461,12 +470,23 @@ public class RecruitsServerConfig {
 
         NobleReputationEnabled = BUILDER.comment("""
                         
-                        Do villages track reputation of players and factions? Reputation changes recruit prices
-                        and unlocks higher trader levels at the Noble Villager.
+                        Do villages track reputation of players and factions? Reputation changes recruit prices,
+                        how fast the Noble Villager rises and how many jobless villagers a hire needs. Only a hostile
+                        village refuses to trade.
                         \t(takes effect after restart)
                         \tdefault: true""")
                 .worldRestart()
                 .define("NobleReputationEnabled", true);
+
+        NobleCompanionTradeGrowth = BUILDER.comment("""
+                        
+                        How many companions (captain, commander, messenger, scout, siege engineer) a Noble Villager
+                        offers compared to recruits: their uses at the start, the new uses on every trader level and
+                        what comes back while he sleeps. 0.25 = a quarter of it.
+                        \t(takes effect after restart)
+                        \tdefault: 0.25""")
+                .worldRestart()
+                .defineInRange("NobleCompanionTradeGrowth", 0.25D, 0D, 1D);
 
         NobleQuestsEnabled = BUILDER.comment("""
                         
@@ -730,12 +750,6 @@ public class RecruitsServerConfig {
 
         BUILDER.pop();
         BUILDER.comment("Captain Config:").push("Captain");
-
-        CaptainRetreatHullPercent = BUILDER.comment("""
-
-                        A captain at sea retreats once his hull is below this percentage while an enemy is about.
-                        \tdefault: 15""")
-                .defineInRange("CaptainRetreatHullPercent", 15, 0, 100);
 
         CaptainChaseLeash = BUILDER.comment("""
 
@@ -1024,7 +1038,8 @@ public class RecruitsServerConfig {
                 .defineInRange("GovernorMaxPatrols", 2, 0, 16);
 
         GovernorDayLoading = BUILDER.comment("""
-                        Should the claim of a Governor be loaded once a day at the villagers' meeting when no player is near?
+                        Should the claim of a Governor be loaded once a day when no player is near?
+                        One claim after the other, spread over the day, never two at the same time, at most 600 ticks each.
                         Then taxes, the inhabitants, the noble election and the production of the Workers addon go on without the owner.
                         \t(takes effect after restart)
                         \tdefault: true""")
@@ -1032,12 +1047,17 @@ public class RecruitsServerConfig {
                 .define("GovernorDayLoading", true);
 
         GovernorDayMaxChunks = BUILDER.comment("""
-                        Maximum number of chunks loaded at the same time for the daily term of the Governors.
-                        Claims that do not fit wait for the next day; who waited longest comes first.
+                        Maximum number of chunks of a claim that is loaded for the daily term of its Governor.
+                        Larger claims are not loaded; their owner gets a message.
                         \t(takes effect after restart)
                         \tdefault: 1000""")
                 .worldRestart()
                 .defineInRange("GovernorDayMaxChunks", 1000, 0, 100000);
+
+        GovernorDayLog = BUILDER.comment("""
+                        Write the daily terms of the Governors into the server log (for tests): which claim is loaded when, how long and why it is released.
+                        \tdefault: false""")
+                .define("GovernorDayLog", false);
 
         GovernorPatrolDwellTicks = BUILDER.comment("""
                         How long in ticks a patrol stays at each patrol point before walking on to the next one.
@@ -1080,7 +1100,7 @@ public class RecruitsServerConfig {
 
         TravelSpeedFactor = BUILDER.comment("""
                         A travelling group that no player can see is taken out of the world and only its position moves on.
-                        Its speed there is the speed it really walked before, multiplied by this factor.
+                        Its speed there is the speed of its slowest member (see below), multiplied by this factor.
                         The factor makes up for the detours of a real way; above 1.0 a journey is faster when nobody watches.
                         \t(takes effect after restart)
                         \tdefault: 0.8""")
@@ -1088,19 +1108,62 @@ public class RecruitsServerConfig {
                 .defineInRange("TravelSpeedFactor", 0.8D, 0.1D, 4.0D);
 
         TravelSpeedOnFoot = BUILDER.comment("""
-                        Speed in blocks per second of a group on foot whose real speed could not be measured,
-                        because it left the world before it walked for ten seconds.
+                        Speed in blocks per second of a group on foot out of the world.
                         \t(takes effect after restart)
                         \tdefault: 4.0""")
                 .worldRestart()
                 .defineInRange("TravelSpeedOnFoot", 4.0D, 0.5D, 40.0D);
 
         TravelSpeedMounted = BUILDER.comment("""
-                        Speed in blocks per second of a mounted group whose real speed could not be measured.
+                        Speed in blocks per second of a mounted group out of the world.
                         \t(takes effect after restart)
                         \tdefault: 8.0""")
                 .worldRestart()
                 .defineInRange("TravelSpeedMounted", 8.0D, 0.5D, 40.0D);
+
+        TravelSpeedSiegeEngine = BUILDER.comment("""
+                        Speed in blocks per second out of the world of a group with a siege weapon or a ground cannon
+                        driven by a siege engineer.
+                        \t(takes effect after restart)
+                        \tdefault: 2.0""")
+                .worldRestart()
+                .defineInRange("TravelSpeedSiegeEngine", 2.0D, 0.5D, 40.0D);
+
+        BUILDER.pop();
+
+        BUILDER.comment("Commander Config (the army of a commander and its morale):").push("Commander");
+
+        CommanderMissingTimeout = BUILDER.comment("""
+                        Ticks after which the owner is told that soldiers of a commander's army are missing.
+                        Missing soldiers stay in the army and join again as soon as they show up.
+                        \t(takes effect after restart)
+                        \tdefault: 6000""")
+                .worldRestart()
+                .defineInRange("CommanderMissingTimeout", 6000, 200, 72000);
+
+        CommanderDefaultRisk = BUILDER.comment("""
+                        How bold commanders are in a field battle, by the ratio R of their strength to the enemy's:
+                        CAUTIOUS attacks from R 1.5 and withdraws below 0.9, NORMAL 1.2 / 0.7, RISKY 0.9 / 0.5.
+                        In between a commander holds his line instead of attacking.
+                        \t(takes effect after restart)
+                        \tdefault: NORMAL""")
+                .worldRestart()
+                .defineEnum("CommanderDefaultRisk", CommanderRisk.NORMAL);
+
+        CommanderCampDistance = BUILDER.comment("""
+                        How far before the border of a besieged claim the commander sets up his camp, in blocks.
+                        \t(takes effect after restart)
+                        \tdefault: 56""")
+                .worldRestart()
+                .defineInRange("CommanderCampDistance", 56, 16, 128);
+
+        CommanderIntelNoise = BUILDER.comment("""
+                        A commander knows the number of defenders of a claim only roughly: up to this share too many or too few.
+                        0.25 = 20 defenders are estimated as 15 to 25. The error stays the same until he scouts again.
+                        \t(takes effect after restart)
+                        \tdefault: 0.25""")
+                .worldRestart()
+                .defineInRange("CommanderIntelNoise", 0.25D, 0.0D, 1.0D);
 
         BUILDER.pop();
 

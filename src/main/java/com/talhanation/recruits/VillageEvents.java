@@ -1,6 +1,7 @@
 package com.talhanation.recruits;
 
 import com.talhanation.recruits.entities.VillagerNobleEntity;
+import com.talhanation.recruits.events.DiplomacyEvent;
 import com.talhanation.recruits.world.RecruitsVillageManager;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -82,6 +83,13 @@ public class VillageEvents {
         if (!(victim.level() instanceof ServerLevel level)) return;
 
         villageManager.onLivingDeath(level, victim, event.getSource());
+    }
+
+    /** Kriegserklärung: die Nobles der Dörfer der Fraktion bieten ein paar Tage die Jagd auf den Feind an. */
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onRelationChanged(DiplomacyEvent.RelationChanged event) {
+        if (villageManager == null || event.isCanceled()) return;
+        villageManager.onRelationChanged(event.getLevel(), event.getFactionA(), event.getFactionB(), event.getNewStatus());
     }
 
     /** Noble getötet oder entfernt: aus dem Dorf austragen und Bett freigeben. Entladen zählt nicht. */

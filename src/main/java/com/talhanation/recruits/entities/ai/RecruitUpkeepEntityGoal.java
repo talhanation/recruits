@@ -42,7 +42,7 @@ public class RecruitUpkeepEntityGoal extends Goal {
         if (i - this.lastCanUseCheck >= 20L) {
             this.lastCanUseCheck = i;
 
-            return recruit.needsToGetFood() && recruit.getUpkeepUUID() != null;
+            return recruit.needsToGetFood() && recruit.getUpkeepUUID() != null && RecruitUpkeepPosGoal.mayGoAlone(recruit);
         }
         return false;
     }
@@ -51,7 +51,7 @@ public class RecruitUpkeepEntityGoal extends Goal {
     public boolean canContinueToUse() {
         // Not throttled: canUse() only answers every 20 ticks and returned false in between, which
         // stopped the goal (and reset the forced upkeep) one tick after it started.
-        return recruit.needsToGetFood() && recruit.getUpkeepUUID() != null;
+        return recruit.needsToGetFood() && recruit.getUpkeepUUID() != null && RecruitUpkeepPosGoal.mayGoAlone(recruit);
     }
 
     private boolean isFoodInEntity(Container container) {

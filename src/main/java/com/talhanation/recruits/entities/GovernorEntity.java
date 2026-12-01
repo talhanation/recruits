@@ -1,6 +1,7 @@
 package com.talhanation.recruits.entities;
 
 import com.talhanation.recruits.Main;
+import com.talhanation.recruits.entities.ai.UseShield;
 import com.talhanation.recruits.governor.ClaimGovernorData;
 import com.talhanation.recruits.governor.GovernorController;
 import com.talhanation.recruits.governor.GovernorGarrison;
@@ -86,6 +87,7 @@ public class GovernorEntity extends AbstractRecruitEntity implements ICompanion 
     @Override
     protected void registerGoals() {
         super.registerGoals();
+        this.goalSelector.addGoal(2, new UseShield(this));
         this.goalSelector.addGoal(2, new GovernorTaskGoal(this));
     }
 
@@ -94,6 +96,12 @@ public class GovernorEntity extends AbstractRecruitEntity implements ICompanion 
         super.tick();
         if (!this.getCommandSenderWorld().isClientSide() && this.isAlive()) {
             controller.tick();
+            // like the noble: sword and shield stay in the inventory, out only in a fight
+            // (the attack goal draws the sword, UseShield the shield)
+            if (this.tickCount % 20 == 0 && this.getTarget() == null) {
+                this.switchMainHandItem(ItemStack::isEmpty);
+                this.switchOffHandItem(ItemStack::isEmpty);
+            }
         }
     }
 

@@ -446,7 +446,16 @@ public class GovernorScreen extends RecruitsScreenBase {
     }
 
     private void buildOrder() {
-        int top = guiTop + CONTENT + 2;
+        // the switch: does the Governor set and move posts himself?
+        ExtendedButton auto = new ExtendedButton(guiLeft + 8, guiTop + CONTENT + 2, LIST_WIDTH, 18,
+                Component.translatableWithFallback(snapshot.autoPosts ? "gui.recruits.governor.order.auto_on" : "gui.recruits.governor.order.auto_off",
+                        snapshot.autoPosts ? "Automatic posts: on" : "Automatic posts: off"),
+                b -> Main.SIMPLE_CHANNEL.sendToServer(new MessageGovernorSetAutoPosts(snapshot.claim, !snapshot.autoPosts)));
+        auto.setTooltip(Tooltip.create(Component.translatableWithFallback("gui.recruits.governor.tooltip.auto_posts",
+                "The Governor sets posts himself: archers on the walls, soldiers behind the gates, patrol points on the streets. He moves them when the garrison changes. Your own posts stay as they are.")));
+        addRenderableWidget(auto);
+
+        int top = guiTop + CONTENT + 24;
         postList = new PanelList<>(guiLeft + 8, top, LIST_WIDTH, guiTop + HEIGHT - 8 - top, 24);
         List<PostEntry> entries = new ArrayList<>();
         for (GovernorPost post : sortedPosts()) entries.add(new PostEntry(post));
@@ -456,6 +465,8 @@ public class GovernorScreen extends RecruitsScreenBase {
     }
 
     /** One post: colour of its type, name and position, who holds it, delete. */
+    private static final Component AUTO_MARK = Component.literal("A");
+
     private class PostEntry extends PanelList.Entry<PostEntry> {
         private final GovernorPost post;
         private final ExtendedButton delete;
@@ -482,6 +493,8 @@ public class GovernorScreen extends RecruitsScreenBase {
             int textY = top + (height - 8) / 2;
             g.drawString(font, post.getLabel(), left + 22, textY, PanelList.TEXT_COLOR, false);
             g.drawString(font, post.getCoordinateString(), left + 100, textY, PanelList.TEXT_GRAY, false);
+            // set by the Governor himself: an "A" in the colour box
+            if (post.isAuto()) g.drawString(font, AUTO_MARK, left + 7, textY, 0xFFFFFF, true);
 
             if (post.getType().isGuardPost()) {
                 String assigned = snapshot.assignedNames.get(post.getId());
@@ -739,7 +752,7 @@ public class GovernorScreen extends RecruitsScreenBase {
             int lx = x + (i % 2) * (MAP_SIZE / 2);
             int ly = y + (i / 2) * 10;
             g.fill(lx, ly + 1, lx + 6, ly + 7, 0xFF000000 | GovernorCategory.colorOf(types[i]));
-            Component name = Component.translatable("gui.recruits.governor.post." + types[i].name().toLowerCase(java.util.Locale.ROOT));
+            Component name = types[i].getDisplayName();
             g.drawString(font, font.plainSubstrByWidth(name.getString(), MAP_SIZE / 2 - 10), lx + 9, ly, TEXT, false);
         }
     }

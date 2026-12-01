@@ -3,6 +3,8 @@ package com.talhanation.recruits.network;
 import com.talhanation.recruits.RecruitEvents;
 import com.talhanation.recruits.entities.AbstractLeaderEntity;
 import com.talhanation.recruits.entities.AbstractRecruitEntity;
+import com.talhanation.recruits.entities.CommanderEntity;
+import com.talhanation.recruits.entities.GovernorEntity;
 import com.talhanation.recruits.entities.ICompanion;
 import com.talhanation.recruits.util.NPCArmy;
 import com.talhanation.recruits.world.RecruitsGroup;
@@ -61,6 +63,24 @@ public class MessageAssignGroupToCompanion implements Message<MessageAssignGroup
         RecruitsGroup group = RecruitEvents.recruitsGroupsManager.getGroup(companionEntity.getGroup());
         if (!CompanionOrders.canManageGroup(companionEntity, sender, group)) return;
 
+        // a leader leads one group: the one he had before is the owner's again (its soldiers free themselves,
+        // see AbstractRecruitEntity#checkLeaderBond)
+        for (RecruitsGroup other : RecruitEvents.recruitsGroupsManager.getAllGroups()) {
+            if (other != group && companionUUID.equals(other.leaderUUID)) other.leaderUUID = null;
+        }
+
+        // A commander gets the whole group as his army, wherever its members are right now: who is not loaded
+        // joins him the moment he is, see ArmyTracker. It used to be only who stood within 100 blocks.
+        if (companionEntity instanceof CommanderEntity commander && commander.getCommanderBrain() != null) {
+            group.leaderUUID = companionUUID;
+            companionEntity.setGroupUUID(group.getUUID());
+            commander.getCommanderBrain().army.assign(serverLevel);
+
+            ServerPlayer owner = CompanionOrders.playerFor(companionEntity, sender);
+            if (owner != null) RecruitEvents.recruitsGroupsManager.broadCastGroupsToPlayer(owner);
+            return;
+        }
+
         // Given by the player himself: the recruits around him, as before. Delivered by a Messenger: the recruits
         // around the leader, the player may be at the other end of the map.
         Entity center = sender != null ? sender : companionEntity;
@@ -72,6 +92,7 @@ public class MessageAssignGroupToCompanion implements Message<MessageAssignGroup
         list.removeIf(living -> !(living instanceof AbstractRecruitEntity recruit)
                 || (recruit.getGroup() == null || !recruit.getGroup().equals(group.getUUID()))
                 || recruit.isGarrison()
+                || recruit instanceof GovernorEntity // stays with his claim
                 || recruit.getUUID().equals(this.companionUUID));
 
         for (LivingEntity living : list) {

@@ -64,9 +64,13 @@ public final class CompanionOrders {
         register(MessageSetTargetPrio::new);
         register(MessageScoutTask::new);
         register(MessageCaptainHarbour::new);
+        register(MessageCaptainMission::new);
         register(MessageSetLeaderGroup::new);
         register(MessageAssignGroupToCompanion::new);
         register(MessageRemoveAssignedGroupFromCompanion::new);
+        register(MessageCommanderDefendClaim::new);
+        register(MessageCommanderSiege::new);
+        register(MessageCommanderSetMission::new);
     }
 
     private CompanionOrders() {

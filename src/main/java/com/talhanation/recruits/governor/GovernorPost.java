@@ -22,7 +22,9 @@ public class GovernorPost {
         RESERVE(2, "reserve"),
         PATROL(3, "patrol"),
         TREASURY(4, "treasury"),
-        UPKEEP(5, "upkeep");
+        UPKEEP(5, "upkeep"),
+        /** Where the ships of the claim lie: on the water, in the claim or at most 3 chunks from it - see ClaimHarbour. */
+        HARBOUR(6, "harbour");
 
         private final int index;
         private final String key;
@@ -50,6 +52,7 @@ public class GovernorPost {
         }
 
         public Component getDisplayName() {
+            if (this == HARBOUR) return Component.translatableWithFallback("gui.recruits.governor.post." + key, "Harbour");
             return Component.translatable("gui.recruits.governor.post." + key);
         }
 
@@ -69,6 +72,8 @@ public class GovernorPost {
     private UUID assigned;
     @Nullable
     private final UUID entity;
+    /** Set by the Governor himself (see GovernorAutoPosts), not by the player: he moves and removes it as needed. */
+    private boolean auto;
 
     public GovernorPost(Type type, BlockPos pos, int number) {
         this(UUID.randomUUID(), type, pos, number, null, null);
@@ -122,6 +127,14 @@ public class GovernorPost {
         this.assigned = assigned;
     }
 
+    public boolean isAuto() {
+        return auto;
+    }
+
+    public void setAuto(boolean auto) {
+        this.auto = auto;
+    }
+
     public boolean isFree() {
         return type.isGuardPost() && assigned == null;
     }
@@ -146,6 +159,7 @@ public class GovernorPost {
         tag.putInt("number", number);
         if (assigned != null) tag.putUUID("assigned", assigned);
         if (entity != null) tag.putUUID("entity", entity);
+        if (auto) tag.putBoolean("auto", true);
         return tag;
     }
 
@@ -156,6 +170,8 @@ public class GovernorPost {
         int number = tag.getInt("number");
         UUID assigned = tag.hasUUID("assigned") ? tag.getUUID("assigned") : null;
         UUID entity = tag.hasUUID("entity") ? tag.getUUID("entity") : null;
-        return new GovernorPost(id, type, pos, number, assigned, entity);
+        GovernorPost post = new GovernorPost(id, type, pos, number, assigned, entity);
+        post.auto = tag.getBoolean("auto");
+        return post;
     }
 }

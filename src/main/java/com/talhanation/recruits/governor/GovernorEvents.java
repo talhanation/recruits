@@ -77,11 +77,15 @@ public class GovernorEvents {
         GovernorModules.forEach("onOwnerChanged", module -> module.onOwnerChanged(event.getLevel(), event.getClaim(), oldOwner, newOwner));
 
         if (data.hasGovernor()) {
-            GovernorManager.notifyPlayer(event.getLevel(), data.getGovernorOwner(), Component.translatable("chat.recruits.governor.stopped_ruling",
+            Component lost = Component.translatable("chat.recruits.governor.stopped_ruling",
                     data.getGovernorName(), event.getClaim().getName(),
-                    Component.translatable("gui.recruits.governor.status.conquered")));
+                    Component.translatable("gui.recruits.governor.status.conquered"));
+            if (oldOwner != null && event.getLevel().getServer().getPlayerList().getPlayer(oldOwner) == null) data.addPendingNotice(oldOwner, lost);
+            else GovernorManager.notifyPlayer(event.getLevel(), oldOwner, lost);
             data.clearGovernor();
         }
+        // the garrison does not give up: it fights the new owners in the claim to the death (G40)
+        GovernorSiege.lastStand(event.getLevel(), event.getClaim(), oldOwner);
         for (GovernorPost post : data.getPosts()) post.setAssigned(null);
         data.patrols.clear();
         data.siegeNotified = false;

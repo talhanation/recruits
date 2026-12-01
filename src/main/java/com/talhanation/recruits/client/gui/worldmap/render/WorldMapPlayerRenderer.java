@@ -12,6 +12,8 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.ItemStack;
@@ -54,32 +56,44 @@ public final class WorldMapPlayerRenderer {
         PoseStack pose = guiGraphics.pose();
         pose.pushPose();
         pose.translate(pixelX, pixelZ, 0);
-        if (player.getVehicle() instanceof Boat) renderBoat(pose, guiGraphics, player);
+        Entity vehicle = player.getVehicle();
+        boolean ship = vehicle != null && Main.isSmallShipsLoaded && SmallShipsBridge.isShip(vehicle);
+        if (vehicle instanceof Boat || ship) renderBoat(pose, guiGraphics, player);
         else renderIcon(pose, guiGraphics, player, scale, usePlayerArrow);
         pose.popPose();
         renderNameTag(guiGraphics, font, player, pixelX, pixelZ, scale);
     }
 
+    /**
+     * The boat or ship he sits in, as its own item (every wood, chest boats, every Small Ships type), turned the way
+     * the boat points - not the way the player looks. The item points to the right (east); facing west it is
+     * mirrored instead of standing on its head.
+     */
     private static void renderBoat(PoseStack pose, GuiGraphics guiGraphics, Player player) {
-        float yaw = player.getYRot() % 360f;
-        if (yaw < -180f) yaw += 360f;
-        if (yaw >= 180f) yaw -= 360f;
-        boolean flipX = yaw > 0;
+        Entity vehicle = player.getVehicle();
+        // yaw 0 is south (down on the map), -90 east (right): on the map that is the angle yaw + 90
+        float angle = Mth.wrapDegrees(vehicle.getYRot() + 90f);
+        boolean west = angle > 90f || angle < -90f;
         pose.pushPose();
-        if (flipX) pose.scale(-1f, 1f, 1f);
+        pose.mulPose(Axis.ZP.rotationDegrees(west ? angle - 180f : angle));
+        if (west) pose.scale(-1f, 1f, 1f);
         pose.scale(1.5f, 1.5f, 1.5f);
         Lighting.setupForFlatItems();
-        ItemStack boat = BOAT_STACK;
-        if (Main.isSmallShipsLoaded
-                && player.getVehicle() != null
-                && SmallShipsBridge.isShip(player.getVehicle())) {
-            ItemStack ship = SmallShipsBridge.getShipItem();
-            if (ship != null) boat = ship;
-        }
         RenderSystem.disableCull();
-        guiGraphics.renderItem(boat, -8, -8);
+        guiGraphics.renderItem(boatItem(vehicle), -8, -8);
         RenderSystem.enableCull();
         pose.popPose();
+    }
+
+    /** The item of exactly this boat or ship; the oak cog or the oak boat if it has none. */
+    private static ItemStack boatItem(Entity vehicle) {
+        ItemStack own = vehicle.getPickResult();
+        if (own != null && !own.isEmpty()) return own;
+        if (Main.isSmallShipsLoaded && SmallShipsBridge.isShip(vehicle)) {
+            ItemStack ship = SmallShipsBridge.getShipItem();
+            if (ship != null) return ship;
+        }
+        return BOAT_STACK;
     }
 
     private static void renderIcon(

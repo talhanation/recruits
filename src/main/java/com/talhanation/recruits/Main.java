@@ -44,7 +44,7 @@ import org.apache.logging.log4j.Logger;
 @Mod(Main.MOD_ID)
 public class Main {
     public static final String MOD_ID = "recruits";
-    public static final int NETWORK_PROTOCOL = 6;
+    public static final int NETWORK_PROTOCOL = 7;
     public static SimpleChannel SIMPLE_CHANNEL;
     public static final Logger LOGGER = LogManager.getLogger(MOD_ID);
     public static boolean isMusketModLoaded;
@@ -234,12 +234,19 @@ public class Main {
                 MessageToClientGovernorData.class,
                 MessageGovernorSetClaim.class,
                 MessageGovernorSetQuestMode.class,
+                MessageGovernorSetAutoPosts.class,
                 MessageGovernorSetUnit.class,
                 MessageRequestCompanionList.class,
                 MessageToClientCompanionList.class,
                 MessageOpenRemoteCompanion.class,
                 MessageToClientOpenRemoteCompanion.class,
-                MessageSendRemoteOrders.class
+                MessageSendRemoteOrders.class,
+                MessageCommanderDefendClaim.class,
+                MessageCommanderSiege.class,
+                MessageCommanderSetMission.class,
+                MessageCommanderRequestStatus.class,
+                MessageToClientCommanderStatus.class,
+                MessageCaptainMission.class
         };
 
 

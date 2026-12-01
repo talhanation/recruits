@@ -31,8 +31,10 @@ import java.util.WeakHashMap;
  * above it (bridges, overhangs - the masts). The room above is only measured
  * where the heightmap shows anything above the water at all.
  *
- * <b>Cells.</b> A cell fits her hull if a disc of half her beam around its
- * centre touches only deep enough water. How far around a cell everything
+ * <b>Cells.</b> A cell fits her hull if a disc of half her beam around a
+ * point of it touches only deep enough water - its centre first, else a point
+ * up to a block off it (see OFFSETS): a channel just her beam wide is found
+ * however it lies against the 2x2 grid, and the way leads through that point. How far around a cell everything
  * fits gives its class: TIGHT (the hull just fits), CLEAR (a block to spare),
  * OPEN (room to swing round), WIDE (OPEN and six blocks more). ESCAPE is water
  * under the keel close to where she lies, so a ship pressed against the shore
@@ -57,6 +59,18 @@ public final class ShipPathfinder {
     /** a way that cannot reach the goal ends in CLEAR rather than TIGHT water if that is at most ~4 cells further off */
     private static final double PARTIAL_SLACK = 4.0D * HEURISTIC_WEIGHT;
     private static final int[][] NEIGHBOURS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    /**
+     * Where in a cell her hull may lie, the centre first: half a block and a block off it, also aslant. A disc of
+     * radius r covers 2r columns around a point on a block edge and 2r+1 around the middle of a block - so a narrow
+     * channel fits her only at points of the right kind, which the centre alone often is not.
+     */
+    private static final double[][] OFFSETS = {
+            {0.0D, 0.0D}, {0.5D, 0.0D}, {-0.5D, 0.0D}, {0.0D, 0.5D}, {0.0D, -0.5D},
+            {1.0D, 0.0D}, {-1.0D, 0.0D}, {0.0D, 1.0D}, {0.0D, -1.0D},
+            {0.5D, 0.5D}, {0.5D, -0.5D}, {-0.5D, 0.5D}, {-0.5D, -0.5D},
+            {1.0D, 0.5D}, {1.0D, -0.5D}, {-1.0D, 0.5D}, {-1.0D, -0.5D},
+            {0.5D, 1.0D}, {-0.5D, 1.0D}, {0.5D, -1.0D}, {-0.5D, -1.0D},
+            {1.0D, 1.0D}, {1.0D, -1.0D}, {-1.0D, 1.0D}, {-1.0D, -1.0D}};
 
     public static final byte BLOCKED = 0, ESCAPE = 1, TIGHT = 2, CLEAR = 3, OPEN = 4, WIDE = 5;
     /** extra cost of a step into a cell, by class */
@@ -139,6 +153,8 @@ public final class ShipPathfinder {
     private final Long2ByteOpenHashMap fits = new Long2ByteOpenHashMap();
     /** per finder: class + 1 */
     private final Long2ByteOpenHashMap classes = new Long2ByteOpenHashMap();
+    /** per finder: which of the OFFSETS the hull fits at, for the cells that fit (0: the centre) */
+    private final Long2ByteOpenHashMap fitAt = new Long2ByteOpenHashMap();
 
     private ShipPathfinder(Columns columns, ShipProfile profile, double originX, double originZ) {
         this.columns = columns;
@@ -187,8 +203,9 @@ public final class ShipPathfinder {
      * round each, less where she lies closer, so she can still plan away from it
      */
     public static Obstacles ships(Entity ship) {
+        // a wreck gone down lies under her keel, not in her way
         List<Boat> found = ship.level().getEntitiesOfClass(Boat.class, ship.getBoundingBox().inflate(SCAN, 8.0D, SCAN),
-                other -> other != ship && other.isAlive() && SmallShipsBridge.isShip(other));
+                other -> other != ship && other.isAlive() && other.getY() > ship.getY() - 1.5D && SmallShipsBridge.isShip(other));
         if (found.isEmpty()) return Obstacles.NONE;
         List<double[]> capsules = new ArrayList<>(found.size());
         List<Entity> ships = new ArrayList<>(found.size());
@@ -312,6 +329,7 @@ public final class ShipPathfinder {
                 boolean diagonal = step[0] != 0 && step[1] != 0;
                 // no squeezing diagonally between two blocked cells
                 if (diagonal && this.classOf(node.x + step[0], node.z) == BLOCKED && this.classOf(node.x, node.z + step[1]) == BLOCKED) continue;
+                if (!this.stepFits(node.x, node.z, nx, nz)) continue;
                 double g = node.g + (diagonal ? DIAGONAL : 1.0D) * (1.0D + EXTRA_COST[cls]);
                 long key = key(nx, nz);
                 Node next = nodes.get(key);
@@ -346,13 +364,13 @@ public final class ShipPathfinder {
             }
             int furthest = at + 1;
             for (int j = chain.size() - 1; j > at + 1; j--) {
-                if (this.isClear(cx, cz, centre(chain.get(j).x), centre(chain.get(j).z), narrowest[j])) {
+                if (this.isClear(cx, cz, this.pointX(chain.get(j)), this.pointZ(chain.get(j)), narrowest[j])) {
                     furthest = j;
                     break;
                 }
             }
-            cx = centre(chain.get(furthest).x);
-            cz = centre(chain.get(furthest).z);
+            cx = this.pointX(chain.get(furthest));
+            cz = this.pointZ(chain.get(furthest));
             corners.add(new double[]{cx, cz});
             at = furthest;
         }
@@ -506,9 +524,47 @@ public final class ShipPathfinder {
         long key = key(cx, cz);
         byte known = this.fits.get(key);
         if (known != 0) return known == 1;
-        boolean free = discFits(this.columns, centre(cx), centre(cz), this.tight);
-        this.fits.put(key, free ? (byte) 1 : (byte) 2);
-        return free;
+        double x = centre(cx), z = centre(cz);
+        for (int i = 0; i < OFFSETS.length; i++) {
+            if (!discFits(this.columns, x + OFFSETS[i][0], z + OFFSETS[i][1], this.tight)) continue;
+            this.fits.put(key, (byte) 1);
+            if (i > 0) this.fitAt.put(key, (byte) i);
+            return true;
+        }
+        this.fits.put(key, (byte) 2);
+        return false;
+    }
+
+    /**
+     * The hull goes straight from the point it fits at in one cell to the one in the next: off the centres a dyke
+     * of a block between two channels could lie between them. At the centres the discs meet anyway.
+     */
+    private boolean stepFits(int fromX, int fromZ, int toX, int toZ) {
+        int a = this.fitsTight(fromX, fromZ) ? this.fitAt.get(key(fromX, fromZ)) : 0;
+        int b = this.fitsTight(toX, toZ) ? this.fitAt.get(key(toX, toZ)) : 0;
+        if (a == 0 && b == 0) return true;
+        double ax = centre(fromX) + OFFSETS[a][0], az = centre(fromZ) + OFFSETS[a][1];
+        double bx = centre(toX) + OFFSETS[b][0], bz = centre(toZ) + OFFSETS[b][1];
+        int steps = Math.max(1, (int) Math.ceil(Math.hypot(bx - ax, bz - az) * 2.0D));
+        for (int i = 1; i < steps; i++) {
+            double t = (double) i / steps;
+            if (!discFits(this.columns, ax + (bx - ax) * t, az + (bz - az) * t, this.tight)) return false;
+        }
+        return true;
+    }
+
+    /** @return where in the cell of this node the way leads: the point her hull fits at, see OFFSETS */
+    private double pointX(Node node) {
+        return centre(node.x) + OFFSETS[this.offsetOf(node)][0];
+    }
+
+    private double pointZ(Node node) {
+        return centre(node.z) + OFFSETS[this.offsetOf(node)][1];
+    }
+
+    private int offsetOf(Node node) {
+        if (!this.fitsTight(node.x, node.z)) return 0; // the cell she lies in, pressed against the shore
+        return this.fitAt.get(key(node.x, node.z));
     }
 
     /** @return true if a disc of this radius around the point touches only columns that carry the hull */

@@ -51,7 +51,49 @@ public class RecruitsHireTradesRegistry {
 
 
     private static final Map<String, Map<Integer, List<RecruitsHireTrade>>> TRADES = new HashMap<>();
+
+    /**
+     * How a unit type grows at the Noble: {@code growth} scales the uses of its trade (the first ones, the new ones
+     * on every trader level, what comes back while the Noble sleeps); {@code experience} scales the progress the Noble
+     * gets for each hire. Read when used, so they can come from a config. Types without rules: 1 and 1.
+     */
+    public record TradeRules(java.util.function.DoubleSupplier growth, java.util.function.DoubleSupplier experience) {
+    }
+
+    private static final Map<ResourceLocation, TradeRules> RULES = new HashMap<>();
+
+    public static void setRules(ResourceLocation entityId, java.util.function.DoubleSupplier growth, java.util.function.DoubleSupplier experience) {
+        RULES.put(entityId, new TradeRules(growth, experience));
+    }
+
+    /** Uses of this unit type at the Noble compared to a recruit (1 = as many). */
+    public static double getGrowth(@Nullable ResourceLocation entityId) {
+        TradeRules rules = entityId == null ? null : RULES.get(entityId);
+        return rules == null ? 1D : Math.max(0D, rules.growth().getAsDouble());
+    }
+
+    /** Progress of the Noble for hiring this unit type compared to a recruit (1 = as much). */
+    public static double getExperience(@Nullable ResourceLocation entityId) {
+        TradeRules rules = entityId == null ? null : RULES.get(entityId);
+        return rules == null ? 1D : Math.max(0D, rules.experience().getAsDouble());
+    }
+
+    /**
+     * {@code amount} times the growth of the unit type, rounded by chance (0.25 × 3 = 0.75: one in three of four
+     * cases), so small amounts of rare units still come now and then.
+     */
+    public static int scaleUses(@Nullable ResourceLocation entityId, int amount, net.minecraft.util.RandomSource random) {
+        double scaled = amount * getGrowth(entityId);
+        int whole = (int) Math.floor(scaled);
+        return whole + (random.nextDouble() < scaled - whole ? 1 : 0);
+    }
+
     public static void registerTrades() {
+        // companions (captain, commander, messenger, scout, siege engineer): fewer at once, see the config
+        for (RecruitsHireTrade companion : new RecruitsHireTrade[]{CAPTAIN, PATROL_LEADER, MESSENGER, SCOUT, SIEGE_ENGINEER}) {
+            setRules(companion.resourceLocation, () -> RecruitsServerConfig.NobleCompanionTradeGrowth.get(), () -> 1D);
+        }
+
         // === Trader Type 0 ===
         addTrade("infantry", 1, RECRUIT, SHIELDMAN);
         addTrade("infantry", 2, HORSEMAN);

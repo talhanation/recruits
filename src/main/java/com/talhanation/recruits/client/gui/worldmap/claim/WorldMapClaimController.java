@@ -76,10 +76,12 @@ public final class WorldMapClaimController {
     }
 
     public void claimChunk(ChunkPos selectedChunk) {
-        if (!canExecuteClaimChunk(selectedChunk)) return;
+        claimChunk(selectedChunk, getNeighborClaim(selectedChunk));
+    }
 
-        RecruitsClaim neighborClaim = getNeighborClaim(selectedChunk);
-        if (neighborClaim == null) return;
+    /** Adds the chunk to this claim; it must be one of the claims next to the chunk. */
+    public void claimChunk(ChunkPos selectedChunk, @Nullable RecruitsClaim neighborClaim) {
+        if (neighborClaim == null || !canExecuteClaimChunk(selectedChunk, neighborClaim)) return;
 
         neighborClaim.addChunk(selectedChunk);
         recalculateCenter(neighborClaim);
@@ -88,9 +90,28 @@ public final class WorldMapClaimController {
         Main.SIMPLE_CHANNEL.sendToServer(new MessageUpdateClaim(neighborClaim));
     }
 
+    /**
+     * The claim a chunk would be added to: a claim of the own faction next to it, one with room first; without one,
+     * any claim next to it (then the status says why it does not work).
+     */
     @Nullable
     public RecruitsClaim getNeighborClaim(ChunkPos chunk) {
+        List<RecruitsClaim> own = getOwnNeighborClaims(chunk);
+        for (RecruitsClaim claim : own) {
+            if (claim.getClaimedChunks() != null && claim.getClaimedChunks().size() < getMaxClaimChunks()) return claim;
+        }
+        if (!own.isEmpty()) return own.get(0);
         return WorldMapClaimIndex.getNeighborClaim(chunk);
+    }
+
+    /** The claims of the own faction next to the chunk; with two or more the menu offers one entry per claim. */
+    public List<RecruitsClaim> getOwnNeighborClaims(ChunkPos chunk) {
+        List<RecruitsClaim> own = new ArrayList<>();
+        if (ClientManager.ownFaction == null) return own;
+        for (RecruitsClaim claim : WorldMapClaimIndex.getNeighborClaims(chunk)) {
+            if (claim.getOwnerFaction() != null && sameFaction(claim.getOwnerFaction(), ClientManager.ownFaction)) own.add(claim);
+        }
+        return own;
     }
 
     public void recalculateCenter(RecruitsClaim claim) {
@@ -221,21 +242,27 @@ public final class WorldMapClaimController {
     }
 
     public boolean canExecuteClaimChunk(ChunkPos pos) {
-        if (getClaimChunkStatus(pos, true) != ClaimPreviewStatus.VALID) return false;
+        return canExecuteClaimChunk(pos, getNeighborClaim(pos));
+    }
+
+    public boolean canExecuteClaimChunk(ChunkPos pos, @Nullable RecruitsClaim neighborClaim) {
+        if (getClaimChunkStatus(pos, true, neighborClaim) != ClaimPreviewStatus.VALID) return false;
         if (!canPlayerPay(ClientManager.configValueChunkCost, player)) return false;
 
-        RecruitsClaim neighborClaim = getNeighborClaim(pos);
         return isPlayerFactionLeader() || isPlayerClaimLeader(neighborClaim);
     }
 
     public Component getClaimChunkDisabledReason(ChunkPos pos) {
-        ClaimPreviewStatus status = getClaimChunkStatus(pos, true);
+        return getClaimChunkDisabledReason(pos, getNeighborClaim(pos));
+    }
+
+    public Component getClaimChunkDisabledReason(ChunkPos pos, @Nullable RecruitsClaim neighborClaim) {
+        ClaimPreviewStatus status = getClaimChunkStatus(pos, true, neighborClaim);
         if (status != ClaimPreviewStatus.VALID) return status.message();
         if (!canPlayerPay(ClientManager.configValueChunkCost, player)) {
             return ClaimPreviewStatus.NOT_ENOUGH_PAYMENT.message();
         }
 
-        RecruitsClaim neighborClaim = getNeighborClaim(pos);
         if (!isPlayerFactionLeader() && !isPlayerClaimLeader(neighborClaim)) {
             return ClaimPreviewStatus.NO_PERMISSION.message();
         }
@@ -265,6 +292,11 @@ public final class WorldMapClaimController {
     }
 
     public ClaimPreviewStatus getClaimChunkStatus(ChunkPos pos, boolean requirePlayerDistance) {
+        return getClaimChunkStatus(pos, requirePlayerDistance, getNeighborClaim(pos));
+    }
+
+    /** Can the chunk be added to this claim next to it? */
+    public ClaimPreviewStatus getClaimChunkStatus(ChunkPos pos, boolean requirePlayerDistance, @Nullable RecruitsClaim neighbor) {
         if (!ClientManager.configValueIsClaimingAllowed) return ClaimPreviewStatus.CLAIMING_DISABLED;
         if (pos == null) return ClaimPreviewStatus.NO_CHUNK;
         if (ClientManager.ownFaction == null) return ClaimPreviewStatus.NO_FACTION;
@@ -272,8 +304,7 @@ public final class WorldMapClaimController {
         if (requirePlayerDistance && isPlayerTooFar(pos)) return ClaimPreviewStatus.TOO_FAR;
         if (WorldMapClaimIndex.isClaimed(pos)) return ClaimPreviewStatus.OCCUPIED;
 
-        RecruitsClaim neighbor = getNeighborClaim(pos);
-        if (neighbor == null) return ClaimPreviewStatus.NO_NEIGHBOR;
+        if (neighbor == null || !WorldMapClaimIndex.getNeighborClaims(pos).contains(neighbor)) return ClaimPreviewStatus.NO_NEIGHBOR;
         if (neighbor.getOwnerFaction() == null || !sameFaction(neighbor.getOwnerFaction(), ClientManager.ownFaction)) {
             return ClaimPreviewStatus.WRONG_FACTION;
         }

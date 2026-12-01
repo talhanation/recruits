@@ -3,6 +3,7 @@ package com.talhanation.recruits.entities.ai;
 import com.talhanation.recruits.entities.AbstractRecruitEntity;
 import com.talhanation.recruits.entities.BowmanEntity;
 import com.talhanation.recruits.entities.CrossBowmanEntity;
+import com.talhanation.recruits.entities.IRangedRecruit;
 import com.talhanation.recruits.util.AttackUtil;
 import net.minecraft.world.entity.EntitySelector;
 import net.minecraft.world.entity.LivingEntity;
@@ -23,6 +24,10 @@ public class RecruitMeleeAttackGoal extends Goal {
     private Path path;
     private int pathingCooldown;
     private final double range;
+    /** A ranged recruit out of arrows goes at his enemy from this far, like a soldier (blocks). */
+    private static final double OUT_OF_AMMO_RANGE = 32.0D;
+    /** A ranged recruit who can shoot again lets go of an enemy this much further away than he started (blocks). */
+    private static final double BACK_TO_BOW = 3.0D;
 
     public RecruitMeleeAttackGoal(AbstractRecruitEntity recruit, double speedModifier, double range) {
         this.recruit = recruit;
@@ -39,6 +44,7 @@ public class RecruitMeleeAttackGoal extends Goal {
             return false;
         }
 
+        double range = this.engageRange();
         boolean isClose = target.distanceToSqr(this.recruit) <= range * range;
         boolean canSee = this.recruit.getSensing().hasLineOfSight(target);
         if (isClose && canSee && canAttackHoldPos() && recruit.getState() != 3 && !recruit.needsToGetFood() && !recruit.getShouldMount() && !recruit.getShouldMovePos()) {
@@ -66,6 +72,9 @@ public class RecruitMeleeAttackGoal extends Goal {
             // visible again.
             this.recruit.setTarget(null);
             return false;
+        } else if (this.prefersBow(target)) {
+            // he can shoot and the enemy stepped back: the bow again instead of running after him
+            return false;
         } else {
             boolean canAttackHoldPos = canAttackHoldPos();
             boolean needsToGetFood = recruit.needsToGetFood();
@@ -73,6 +82,23 @@ public class RecruitMeleeAttackGoal extends Goal {
             boolean getShouldMovePos = recruit.getShouldMovePos();
             return (!(target instanceof Player) || !target.isSpectator() && !((Player) target).isCreative()) && canAttackHoldPos && recruit.getState() != 3 && !needsToGetFood && !getShouldMount && !getShouldMovePos;
         }
+    }
+
+    /**
+     * An archer keeps his distance and shoots; he fights in melee only who stands right in front of him. Out of
+     * arrows (or without a bow) he is a soldier like any other and goes at his enemy.
+     */
+    private double engageRange() {
+        if (this.recruit instanceof IRangedRecruit ranged && this.recruit.getShouldRanged() && !ranged.canShootNow()) {
+            return Math.max(this.range, OUT_OF_AMMO_RANGE);
+        }
+        return this.range;
+    }
+
+    private boolean prefersBow(LivingEntity target) {
+        if (!(this.recruit instanceof IRangedRecruit ranged) || !this.recruit.getShouldRanged() || !ranged.canShootNow()) return false;
+        double leave = this.range + BACK_TO_BOW;
+        return target.distanceToSqr(this.recruit) > leave * leave;
     }
 
     public void start() {
@@ -126,8 +152,19 @@ public class RecruitMeleeAttackGoal extends Goal {
                 }
                 this.recruit.getNavigation().moveTo(target, this.speedModifier);
             }
+            else if (recruit.holdFormation && coolDownElapsed) {
+                // in a closed line he runs after nobody, but keeps his place in it: the line brings him to the enemy
+                Vec3 pos = recruit.getHoldPos();
+                if (pos != null && recruit.distanceToSqr(pos) > HOLD_PLACE_SQR) {
+                    this.pathingCooldown = 5;
+                    this.recruit.getNavigation().moveTo(pos.x, pos.y, pos.z, this.recruit.moveSpeed);
+                }
+            }
         }
     }
+
+    /** Further than this from his place in a held line he steps back into it (blocks, squared). */
+    private static final double HOLD_PLACE_SQR = 1.5D * 1.5D;
 
     private boolean canAttackHoldPos() {
         Vec3 pos = recruit.getHoldPos();

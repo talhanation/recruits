@@ -137,12 +137,19 @@ public class NobleScreen extends RecruitsScreenBase {
             return;
         }
 
+        // what the reputation does: prices, how fast the noble rises, spare hires, jobless villagers needed
         int percent = NobleReputation.getPricePercent(info.effectiveReputation);
         String percentText = (percent > 0 ? "+" : "") + percent + " %";
-        drawLeft(guiGraphics, Component.translatable("gui.recruits.noble.prices", percentText, tier.getMaxTradeLevel()), 96);
+        String factor = String.format(java.util.Locale.ROOT, "%.2f", NobleReputation.getLevelFactor(info.effectiveReputation))
+                .replaceAll("0+$", "").replaceAll("\\.$", "");
+        drawLeft(guiGraphics, Component.translatableWithFallback("gui.recruits.noble.effects.prices",
+                "Prices %s · Noble rises x%s", percentText, factor), 96);
+        int spare = (int) Math.round(NobleReputation.getSpareChance(info.effectiveReputation) * 100D);
+        drawLeft(guiGraphics, Component.translatableWithFallback("gui.recruits.noble.effects.hire",
+                "Free hire %s %% · %s jobless needed", spare, info.getMinJobless()), 108);
 
         Component next = getNextTierHint(info.effectiveReputation);
-        if (next != null) drawLeft(guiGraphics, next, 108);
+        if (next != null) drawLeft(guiGraphics, next, 120);
     }
 
     @Nullable

@@ -6,7 +6,13 @@ import com.talhanation.recruits.config.RecruitsServerConfig;
 import com.talhanation.recruits.entities.AbstractRecruitEntity;
 import com.talhanation.recruits.entities.AbstractTravelEntity;
 import com.talhanation.recruits.world.SimulatedTravelSaveData.Walker;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -29,9 +35,11 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -71,6 +79,8 @@ public class SimulatedTravelManager {
     private static final double STUCK_SKIP = 48.0D;
     private static final double SPAWN_SKIP = 16.0D;
     private static final int SHIP_SPACING = 14;
+    /** On land the group is set down in rings around the leader, at most this many blocks out (per axis). */
+    private static final int LAND_SPREAD = 12;
     private static final long UNPACK_DWELL = 100L;
     private static final long WALKER_SILENT = 60L;
     private static final long RECOVER_INTERVAL = 600L;
@@ -124,9 +134,71 @@ public class SimulatedTravelManager {
             }
             SimulatedTravel travel = data == null ? null : data.travels.get(id);
             if (travel == null || !travel.plan.route || !travel.plan.water) return;
-            travel.plan.sea = route;
+            travel.plan.setWay(route);
             data.setDirty();
         });
+    }
+
+    /**
+     * One way over water from her to a goal that may lie on land (a claim): any water that carries her within
+     * goalReach blocks of it counts, see {@link SeaRoutePlanner}. For a captain's mission, apart from his route.
+     *
+     * @param owner who asks - a request of the same owner that still waits is replaced
+     * @param done  gets the way, on the server thread
+     */
+    public void planSeaWay(ServerLevel level, UUID owner, BlockPos from, BlockPos to, int goalReach, long signature,
+                           int depth, double radius, int surface, Consumer<SeaRoute> done) {
+        seaPlanner.request(level, owner, List.of(from, to), false, signature, depth, radius, surface, goalReach, done);
+    }
+
+    /**
+     * Finds the way over land along the route of a leader, or of one journey (then the start is the first point),
+     * in the background ({@link SeaRoutePlanner#requestLand}). The result goes to {@link AbstractTravelEntity#onLandRoute}
+     * - or straight into his journey if he left the world meanwhile.
+     */
+    public void planLandRoute(AbstractTravelEntity leader, List<BlockPos> points, boolean cycle, long signature) {
+        if (!(leader.level() instanceof ServerLevel level)) return;
+        this.planLandRoute(level, leader.getUUID(), points, cycle, signature);
+    }
+
+    private void planLandRoute(ServerLevel level, UUID id, List<BlockPos> points, boolean cycle, long signature) {
+        seaPlanner.requestLand(level, id, points, cycle, signature, route -> {
+            if (level.getEntity(id) instanceof AbstractTravelEntity present && present.isAlive()) {
+                present.onLandRoute(route);
+                return;
+            }
+            SimulatedTravel travel = data == null ? null : data.travels.get(id);
+            if (travel == null || travel.plan.water) return;
+            // one journey takes only the way asked for it; a route is asked for again when it changes
+            if (!travel.plan.route && travel.plan.waySignature != route.signature) return;
+            travel.plan.setWay(route);
+            data.setDirty();
+        });
+    }
+
+    /** A target that walked this far from where the way of the journey leads: the way is asked for again (blocks). */
+    public static final double WAY_REPLAN_DISTANCE = 64.0D;
+    /** ... but not more often than this (ticks). */
+    public static final long WAY_REPLAN_TICKS = 30L * 20L;
+
+    /**
+     * One journey on land (a messenger, a commander to his claim): its way from here to where it goes, see
+     * {@link SeaRoutePlanner#requestLand}. Until it is found the journey goes in a straight line.
+     */
+    public static void askJourneyWay(ServerLevel level, UUID id, TravelPlan plan, BlockPos from, BlockPos to) {
+        SimulatedTravelManager manager = get();
+        if (manager == null || plan.route || plan.water) return;
+        plan.waySignature = 31L * to.asLong() + from.asLong() + 1L;
+        plan.wayEnd = to.immutable();
+        manager.planLandRoute(level, id, List.of(from.immutable(), to.immutable()), false, plan.waySignature);
+    }
+
+    /** A journey after a player or companion: has he walked far from where its way leads? */
+    public static boolean wayOutdated(TravelPlan plan, Vec3 destination) {
+        if (plan.route || plan.water || plan.turnedBack || !plan.followsTarget()) return false;
+        if (plan.wayEnd == null) return true;
+        return Vec3.atCenterOf(plan.wayEnd).distanceToSqr(destination.x, plan.wayEnd.getY() + 0.5D, destination.z)
+                > WAY_REPLAN_DISTANCE * WAY_REPLAN_DISTANCE;
     }
 
     // ---- Walking leaders ----
@@ -332,8 +404,8 @@ public class SimulatedTravelManager {
             }
         }
 
-        double measured = plan.speed > 0.0D ? plan.speed : leader.getDefaultTravelSpeed();
-        double speed = Math.max(MIN_SPEED, measured * RecruitsServerConfig.TravelSpeedFactor.get());
+        // fixed paces, the slowest one counts: somebody on foot and the whole group walks
+        double speed = Math.max(MIN_SPEED, leader.getTravelSpeed(savedRoots) * RecruitsServerConfig.TravelSpeedFactor.get());
         long now = gameTime(level.getServer());
         SimulatedTravel travel = new SimulatedTravel(leader.getUUID(), leader.getOwnerUUID(), level.dimension().location(),
                 leader.getX(), leader.getY(), leader.getZ(), leader.getYRot(), plan, speed, now, skip, watchRange(level, roots), saved);
@@ -354,9 +426,8 @@ public class SimulatedTravelManager {
             RecruitEvents.recruitsCompanionManager.snapshot(leader); // how he looks now, for his screen from far away
             RecruitEvents.recruitsCompanionManager.updateTravelling(travel.leader, travel.dimension, leader.blockPosition(), now);
         }
-        Main.LOGGER.debug("Recruits travel: {} left the world at {} with {} companions, {} blocks/s ({}), skip {}",
-                leader.getName().getString(), leader.blockPosition(), saved.size() - 1, String.format("%.2f", speed),
-                plan.speed > 0.0D ? "measured" : "default", skip);
+        Main.LOGGER.debug("Recruits travel: {} left the world at {} with {} companions, {} blocks/s, skip {}",
+                leader.getName().getString(), leader.blockPosition(), saved.size() - 1, String.format("%.2f", speed), skip);
         return true;
     }
 
@@ -392,6 +463,11 @@ public class SimulatedTravelManager {
             travel.atDestination = !travel.plan.isWaitingForTarget();
             return;
         }
+        // after a player or companion who walked away from where the way leads: the way from here to him
+        if (wayOutdated(plan, destination) && now - plan.wayAskedAt >= WAY_REPLAN_TICKS) {
+            plan.wayAskedAt = now;
+            askJourneyWay(level, travel.leader, plan, BlockPos.containing(travel.x, travel.y, travel.z), BlockPos.containing(destination));
+        }
 
         double left = travel.speed * seconds;
         travel.y = destination.y;
@@ -399,7 +475,14 @@ public class SimulatedTravelManager {
         // by ship along a route: from corner to corner of the sea way, the way point at its end
         for (int corner = 0; corner < 16 && !arrived; corner++) {
             Vec3 stop = plan.seaStop(travel.x, travel.z, destination);
-            if (stop == null) { // no water leads on: she lies here
+            if (stop == null) {
+                // no way leads on: turn back (the world is not generated there, or a journey that may), else lie here
+                if (plan.shouldTurnBack()) {
+                    plan.turnBack(); // saved with the round, see tick()
+                    destination = plan.resolve(server, level.dimension(), now);
+                    if (destination == null) return;
+                    continue;
+                }
                 travel.atDestination = false;
                 return;
             }
@@ -547,28 +630,34 @@ public class SimulatedTravelManager {
         long away = Math.max(0L, now - travel.packedAt);
         RandomSource random = level.getRandom();
         AbstractTravelEntity leader = null;
+        // one block each, the leader in the middle, the others in rings around him: nobody is crushed by the others
+        Set<Long> taken = new HashSet<>();
 
         for (int i = 0; i < travel.entities.size(); i++) {
+            Entity root = EntityType.loadEntityRecursive(travel.entities.get(i), level, entity -> entity);
+            if (root == null) {
+                Main.LOGGER.warn("Recruits: could not load a travelling entity of {}", travel.leader);
+                continue;
+            }
             BlockPos pos = spawn;
-            if (i > 0) {
-                BlockPos near;
-                if (travel.plan.water) {
+            if (travel.plan.water) {
+                if (i > 0) {
                     // ships in line astern, a good ship's length apart, so no hull lies in another
                     double back = Math.toRadians(travel.yaw + 90.0F);
                     BlockPos astern = spawn.offset((int) Math.round(-Math.cos(back) * SHIP_SPACING * i), 0, (int) Math.round(-Math.sin(back) * SHIP_SPACING * i));
-                    near = findFreeNear(level, astern, 0, 3, true, random);
-                } else {
-                    near = findFreeNear(level, spawn, 0, 2 + Math.min(6, i / 4), false, random);
+                    BlockPos near = findFreeNear(level, astern, 0, 3, true, random);
+                    if (near != null) pos = near;
                 }
-                if (near != null) pos = near;
+            } else {
+                BlockPos near = freeSpot(level, spawn, taken);
+                if (near == null) near = findFreeNear(level, spawn, 0, LAND_SPREAD, false, random);
+                pos = near != null ? near : spreadFallback(spawn, i);
             }
+            taken.add(ChunkPos.asLong(pos.getX(), pos.getZ()));
             double px = pos.getX() + 0.5D, py = pos.getY(), pz = pos.getZ() + 0.5D;
-            Entity root = EntityType.loadEntityRecursive(travel.entities.get(i), level, entity -> {
-                entity.moveTo(px, py, pz, travel.yaw, 0.0F);
-                return entity;
-            });
+            for (Entity entity : root.getSelfAndPassengers().toList()) entity.moveTo(px, py, pz, travel.yaw, 0.0F);
             // an entity that is already in the world (old copy after a crash) is not added a second time
-            if (root == null || !level.tryAddFreshEntityWithPassengers(root)) {
+            if (!level.tryAddFreshEntityWithPassengers(root)) {
                 Main.LOGGER.warn("Recruits: could not put a travelling entity of {} back into the world at {}", travel.leader, pos);
                 continue;
             }
@@ -611,6 +700,28 @@ public class SimulatedTravelManager {
         // at the end of the journey the group has to appear somewhere
         BlockPos fallback = surface(level, center, water);
         return fallback != null ? fallback : center;
+    }
+
+    /** The nearest free spot around the center, ring by ring, that no one of the group stands on yet. */
+    @Nullable
+    private static BlockPos freeSpot(ServerLevel level, BlockPos center, Set<Long> taken) {
+        for (int ring = 0; ring <= LAND_SPREAD; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                    BlockPos pos = surface(level, center.offset(dx, 0, dz), false);
+                    if (pos == null || !isFree(level, pos, false) || taken.contains(ChunkPos.asLong(pos.getX(), pos.getZ()))) continue;
+                    return pos;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** No free spot at all: at least not on top of each other - a square around the spawn, one block each. */
+    private static BlockPos spreadFallback(BlockPos spawn, int index) {
+        int side = 7;
+        return spawn.offset(index % side - side / 2, 0, (index / side) % side - side / 2);
     }
 
     /** A free spot on the surface around the center, at least min and at most max blocks away (per axis). */
@@ -664,6 +775,118 @@ public class SimulatedTravelManager {
 
     private static long gameTime(MinecraftServer server) {
         return server.overworld().getGameTime();
+    }
+
+    // ---- Debug ----
+
+    /**
+     * All journeys for the chat, see {@code /recruits admin debugManager listTravels}: the groups out of the world,
+     * then the leaders on a journey who walk in the world. A click on the position suggests a teleport there.
+     */
+    public List<Component> describe(MinecraftServer server) {
+        List<Component> lines = new ArrayList<>();
+        if (data == null) {
+            lines.add(Component.literal("Simulated travel is not loaded.").withStyle(ChatFormatting.RED));
+            return lines;
+        }
+        long now = gameTime(server);
+
+        lines.add(Component.literal("Out of the world: " + data.travels.size()).withStyle(ChatFormatting.GOLD));
+        for (SimulatedTravel travel : data.travels.values()) {
+            CompoundTag first = travel.entities.isEmpty() ? null : travel.entities.get(0);
+            MutableComponent line = Component.literal("- ").append(nameOf(first, travel.leader).copy().withStyle(ChatFormatting.AQUA));
+            line.append(Component.literal(" (" + ownerName(server, travel.owner) + ")").withStyle(ChatFormatting.GRAY));
+            line.append(" ").append(position(travel.dimension, travel.x, travel.y, travel.z));
+            line.append(Component.literal(String.format(java.util.Locale.ROOT, " %.1f b/s, %d units, away %ds",
+                    travel.speed, travel.entities.size(), Math.max(0L, now - travel.packedAt) / 20L)).withStyle(ChatFormatting.GRAY));
+            lines.add(line);
+            lines.add(Component.literal("    " + describe(server, travel.plan)
+                    + (travel.atDestination ? ", at destination" : "")
+                    + (travel.skip > 0.0D ? String.format(java.util.Locale.ROOT, ", skip %.0f", travel.skip) : ""))
+                    .withStyle(ChatFormatting.DARK_GRAY));
+        }
+
+        lines.add(Component.literal("Walking in the world: " + data.walkers.size()).withStyle(ChatFormatting.GOLD));
+        for (Map.Entry<UUID, Walker> entry : data.walkers.entrySet()) {
+            Walker walker = entry.getValue();
+            ServerLevel level = server.getLevel(ResourceKey.create(Registries.DIMENSION, walker.dimension));
+            Entity entity = level == null ? null : level.getEntity(entry.getKey());
+            MutableComponent line = Component.literal("- ");
+            if (entity != null) {
+                line.append(entity.getName().copy().withStyle(ChatFormatting.AQUA));
+                UUID owner = entity instanceof AbstractRecruitEntity recruit ? recruit.getOwnerUUID() : null;
+                line.append(Component.literal(" (" + ownerName(server, owner) + ")").withStyle(ChatFormatting.GRAY));
+                line.append(" ").append(position(walker.dimension, entity.getX(), entity.getY(), entity.getZ()));
+            } else {
+                line.append(Component.literal(entry.getKey().toString()).withStyle(ChatFormatting.AQUA));
+                line.append(" ").append(position(walker.dimension, walker.pos.getX(), walker.pos.getY(), walker.pos.getZ()));
+                line.append(Component.literal(" not loaded").withStyle(ChatFormatting.RED));
+            }
+            line.append(Component.literal(String.format(java.util.Locale.ROOT, ", seen %ds ago",
+                    Math.max(0L, now - walker.lastSeen) / 20L)).withStyle(ChatFormatting.GRAY));
+            lines.add(line);
+            if (entity instanceof AbstractTravelEntity traveller && traveller.getTravelPlan() != null) {
+                lines.add(Component.literal("    " + describe(server, traveller.getTravelPlan())).withStyle(ChatFormatting.DARK_GRAY));
+            }
+        }
+        return lines;
+    }
+
+    private static String describe(MinecraftServer server, TravelPlan plan) {
+        StringBuilder text = new StringBuilder();
+        if (plan.targetPlayer != null) text.append("to player ").append(ownerName(server, plan.targetPlayer));
+        else if (plan.targetCompanion != null) text.append("to companion ").append(plan.targetCompanion);
+        else if (plan.route) text.append(plan.cycle ? "route (cycle)" : "route (back and forth)");
+        else text.append("journey");
+        text.append(plan.water ? ", by sea" : ", by land");
+        BlockPos point = plan.currentPoint();
+        if (!plan.points.isEmpty()) {
+            text.append(", point ").append(plan.index + 1).append("/").append(plan.points.size());
+            if (point != null) text.append(" at ").append(point.getX()).append(" ").append(point.getY()).append(" ").append(point.getZ());
+        }
+        if (plan.waiting) text.append(", waiting");
+        if (plan.returning) text.append(", returning");
+        if (plan.isWaitingForTarget()) text.append(", target gone");
+        if (plan.targetLost) text.append(", target lost");
+        if (plan.turnedBack) text.append(", turned back");
+        if (plan.sea != null) text.append(", way of ").append(plan.sea.legs()).append(" legs");
+        else text.append(", no way yet");
+        return text.toString();
+    }
+
+    /** The custom name or the type of the saved leader. */
+    private static Component nameOf(@Nullable CompoundTag tag, UUID fallback) {
+        if (tag != null && tag.contains("CustomName")) {
+            try {
+                Component name = Component.Serializer.fromJson(tag.getString("CustomName"));
+                if (name != null) return name;
+            } catch (RuntimeException ignored) {
+                // an odd name: the type then
+            }
+        }
+        if (tag != null && tag.contains("id")) {
+            EntityType<?> type = EntityType.byString(tag.getString("id")).orElse(null);
+            if (type != null) return type.getDescription();
+        }
+        return Component.literal(fallback.toString());
+    }
+
+    private static String ownerName(MinecraftServer server, @Nullable UUID owner) {
+        if (owner == null) return "no owner";
+        ServerPlayer player = server.getPlayerList().getPlayer(owner);
+        if (player != null) return player.getGameProfile().getName();
+        return server.getProfileCache() == null ? owner.toString()
+                : server.getProfileCache().get(owner).map(com.mojang.authlib.GameProfile::getName).orElse(owner.toString());
+    }
+
+    /** "x y z" - a click suggests the teleport there. */
+    private static Component position(ResourceLocation dimension, double x, double y, double z) {
+        String text = String.format(java.util.Locale.ROOT, "%d %d %d", (int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        String command = "/execute in " + dimension + " run tp @s " + text;
+        return Component.literal("[" + text + (dimension.getPath().equals("overworld") ? "" : " " + dimension.getPath()) + "]")
+                .withStyle(style -> style.withColor(ChatFormatting.GREEN)
+                        .withClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, command))
+                        .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(command))));
     }
 
     /** How far a player sees this group, in blocks: its tracking range, but never further than the view distance. */

@@ -34,10 +34,20 @@ public class MessengerScreen extends RecruitsScreenBase {
     private static final MutableComponent TOOLTIP_MESSENGER = Component.translatable("gui.recruits.inv.tooltip.messenger");
     private static final MutableComponent BUTTON_SEND_MESSENGER = Component.translatable("gui.recruits.inv.text.send_messenger");
     private static final int fontColor = 4210752;
+    /** Text the box starts with instead of the last message, used once; null: the last message. */
+    private String startText;
+
     public MessengerScreen(MessengerEntity messenger, Player player) {
         super(Component.literal(""), 197,250);
         this.player = player;
         this.messenger = messenger;
+    }
+
+    /** Writing back to who answered: he is the target, the box starts empty. */
+    public MessengerScreen(MessengerEntity messenger, Player player, RecruitsPlayerInfo target) {
+        this(messenger, player);
+        MessengerScreen.playerInfo = target;
+        this.startText = "";
     }
 
     @Override
@@ -72,7 +82,8 @@ public class MessengerScreen extends RecruitsScreenBase {
         clearWidgets();
 
         this.textFieldMessage = new MultiLineEditBox(font, guiLeft + 3, guiTop + ySize - 203,  186, 150, Component.literal(""), Component.literal(""));
-        this.textFieldMessage.setValue(messenger.getMessage());
+        this.textFieldMessage.setValue(startText != null ? startText : messenger.getMessage());
+        this.startText = null;
         addRenderableWidget(textFieldMessage);
 
         Button sendButton = addRenderableWidget(new ExtendedButton(guiLeft + 33, guiTop + ySize - 52 , 128, 20, BUTTON_SEND_MESSENGER,

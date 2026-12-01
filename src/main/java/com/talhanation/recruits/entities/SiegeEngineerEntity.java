@@ -49,6 +49,16 @@ public class SiegeEngineerEntity extends AbstractRecruitEntity implements ICompa
 
     private final Predicate<ItemEntity> ALLOWED_ITEMS = (item) ->
             (!item.hasPickUpDelay() && item.isAlive() && getInventory().canAddItem(item.getItem()) && this.wantsToPickUp(item.getItem()));
+    /** A siege weapon or a Small Ships ground cannon: a slow engine he drives, the army has to wait for it. */
+    public static boolean isEngine(@Nullable Entity vehicle) {
+        return vehicle != null && (SiegeWeapon.isSiegeWeapon(vehicle) || GroundCannon.isGroundCannon(vehicle));
+    }
+
+    /** He sits on a siege weapon or a ground cannon, see {@link #isEngine}. */
+    public boolean drivesEngine() {
+        return isEngine(this.getVehicle());
+    }
+
     public SiegeEngineerEntity(EntityType<? extends AbstractRecruitEntity> entityType, Level world) {
         super(entityType, world);
         this.catapultController = new SiegeWeaponCatapultController(this, world);

@@ -13,11 +13,24 @@ import java.util.UUID;
 
 public class MessageAnswerMessenger implements Message<MessageAnswerMessenger> {
 
+    /** The target player sends the messenger back, with his answer if he wrote one. */
+    public static final byte ANSWER = 0;
+    /** The owner read the answer the messenger brought back. */
+    public static final byte READ_REPLY = 1;
+    private static final int MAX_REPLY_LENGTH = 512;
+
     private UUID recruit;
+    private byte action = ANSWER;
+    private String reply = "";
     public MessageAnswerMessenger() {
     }
     public MessageAnswerMessenger(UUID recruit) {
+        this(recruit, ANSWER, "");
+    }
+    public MessageAnswerMessenger(UUID recruit, byte action, String reply) {
         this.recruit = recruit;
+        this.action = action;
+        this.reply = reply == null ? "" : reply;
     }
 
     public Dist getExecutingSide() {
@@ -31,8 +44,16 @@ public class MessageAnswerMessenger implements Message<MessageAnswerMessenger> {
                 context.getSender().getBoundingBox().inflate(16D)
         );
         for (MessengerEntity messenger : list){
+            if (!messenger.getUUID().equals(this.recruit)) continue;
 
-            if (messenger.getUUID().equals(this.recruit) && NetworkSecurity.canAnswerMessenger(player, messenger)){
+            if (this.action == READ_REPLY) {
+                if (NetworkSecurity.canControl(player, messenger)) messenger.clearReply();
+                continue;
+            }
+
+            if (NetworkSecurity.canAnswerMessenger(player, messenger)){
+                String answer = NetworkSecurity.cleanText(this.reply, MAX_REPLY_LENGTH);
+                if (answer != null && !answer.isEmpty()) messenger.setReply(answer, player.getName().getString());
 
                 messenger.teleportWaitTimer = 100;
                 context.getSender().sendSystemMessage(messenger.MESSENGER_INFO_ON_MY_WAY());
@@ -45,10 +66,14 @@ public class MessageAnswerMessenger implements Message<MessageAnswerMessenger> {
     }
     public MessageAnswerMessenger fromBytes(FriendlyByteBuf buf) {
         this.recruit = buf.readUUID();
+        this.action = buf.readByte();
+        this.reply = buf.readUtf(MAX_REPLY_LENGTH * 4);
         return this;
     }
 
     public void toBytes(FriendlyByteBuf buf) {
         buf.writeUUID(recruit);
+        buf.writeByte(action);
+        buf.writeUtf(reply, MAX_REPLY_LENGTH * 4);
     }
 }

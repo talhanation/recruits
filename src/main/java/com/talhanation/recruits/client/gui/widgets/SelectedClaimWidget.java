@@ -63,15 +63,24 @@ public class SelectedClaimWidget extends AbstractWidget {
             bannerRenderer.renderBanner(guiGraphics, x, y, 20, h, 10);
         }
 
+        // the text stays between the banner and the button: long names are cut with "...", both lines inside the height
         int textX = x + 22;
+        int textWidth = Math.max(0, actionButton.getX() - 2 - textX);
         if (info.isEmpty()) {
-            guiGraphics.drawString(font, claimName, textX, y + (h - font.lineHeight) / 2, NAME_COLOR, false);
+            guiGraphics.drawString(font, fit(claimName, textWidth), textX, y + (h - font.lineHeight) / 2 + 1, NAME_COLOR, false);
         } else {
-            guiGraphics.drawString(font, claimName, textX, y + 2, NAME_COLOR, false);
-            guiGraphics.drawString(font, info, textX, y + 2 + font.lineHeight + 1, INFO_COLOR, false);
+            int lines = font.lineHeight * 2;
+            int top = y + Math.max(1, (h - lines) / 2 + 1);
+            guiGraphics.drawString(font, fit(claimName, textWidth), textX, top, NAME_COLOR, false);
+            guiGraphics.drawString(font, fit(info, textWidth), textX, top + font.lineHeight, INFO_COLOR, false);
         }
 
         actionButton.render(guiGraphics, mouseX, mouseY, partialTick);
+    }
+
+    private String fit(String text, int width) {
+        if (font.width(text) <= width) return text;
+        return font.plainSubstrByWidth(text, Math.max(0, width - font.width("..."))) + "...";
     }
 
     @Override

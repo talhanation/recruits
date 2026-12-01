@@ -47,8 +47,6 @@ public class TravelPlan {
     /** Way points, walked in order. With a target player: where to go when he is not there. */
     public final List<BlockPos> points = new ArrayList<>();
     public int index;
-    /** Blocks per second, measured while the group really walked. 0 = not measured yet. */
-    public double speed;
     /** A journey by ship: the group is put back on water. */
     public boolean water;
 
@@ -63,9 +61,26 @@ public class TravelPlan {
     /** Route: standing at the current point until {@link #waitUntil} (game time), then on to the next one. */
     public boolean waiting;
     public long waitUntil;
-    /** Route by ship: the way over water from way point to way point. Null: not found yet, the straight line it is. */
+    /**
+     * The way from way point to way point: over water by ship, over land on foot or horseback (see SeaRoutePlanner).
+     * A route has a leg from every way point to the next one; one journey (not a route) a leg from its start to
+     * its first point, then on from point to point. Null: not found yet, the straight line it is.
+     */
     @Nullable
     public SeaRoute sea;
+    /** What the way of a journey on land was asked for, so a late answer for an old journey is not taken. */
+    public long waySignature;
+    /** One journey: where its way over land was asked to lead - a target that walked far from it asks again. */
+    @Nullable
+    public BlockPos wayEnd;
+    /** One journey may turn back when no way leads on (a messenger on his way out, a commander to his claim). */
+    public boolean mayTurnBack;
+    /** One journey turned back (see {@link #turnBack()}): it goes the way it came, back to where it started. */
+    public boolean turnedBack;
+    /** When the way of this journey was last asked for (game time), see SimulatedTravelManager#wayOutdated. */
+    public transient long wayAskedAt = Long.MIN_VALUE / 2;
+    /** The leg {@link #seaStop} found to end short, -1: none. */
+    private transient int blockedLeg = -1;
     /** Where on the sea way the ship is: the leg (and its direction) and the next corner of it. Found again after loading. */
     private transient int seaLeg = Integer.MIN_VALUE;
     private transient int seaCorner;
@@ -127,10 +142,13 @@ public class TravelPlan {
      */
     @Nullable
     public Vec3 seaStop(double x, double z, Vec3 destination) {
-        if (sea == null || !route || !water) return destination;
-        // the leg she is on: from the way point before the current one, on the way back from the one after it
-        boolean back = !cycle && returning;
-        int leg = cycle ? Math.floorMod(index - 1, Math.max(1, points.size())) : back ? index : index - 1;
+        blockedLeg = -1;
+        if (sea == null) return destination;
+        // the leg she is on: from the way point before the current one, on the way back from the one after it;
+        // one journey: its leg i leads to point i, a journey to a player or companion has the one leg to where he
+        // was - from its end on it goes straight to him; turned back, it goes its leg backwards
+        boolean back = (route && !cycle && returning) || turnedBack;
+        int leg = turnedBack || followsTarget() ? 0 : !route ? index : cycle ? Math.floorMod(index - 1, Math.max(1, points.size())) : back ? index : index - 1;
         if (leg < 0 || leg >= sea.legs()) return destination;
         int[] way = sea.leg(leg);
         int corners = way.length / 2;
@@ -144,8 +162,61 @@ public class TravelPlan {
             double cx = way[at] + 0.5D, cz = way[at + 1] + 0.5D;
             if (Math.abs(cx - x) > 1.0D || Math.abs(cz - z) > 1.0D) return new Vec3(cx, destination.y, cz);
         }
-        // a way that ends short of the way point: she lies where the water ends
-        return sea.isPartial(leg) && !back ? null : destination;
+        // a way that ends short of the way point: she lies where the water ends, see shouldTurnBack()
+        if (sea.isPartial(leg) && !back) {
+            blockedLeg = leg;
+            return null;
+        }
+        return destination;
+    }
+
+    /** The way to her current way point: from the way point before, see {@link #seaStop}. A journey asks for it itself. */
+    public void setWay(@Nullable SeaRoute way) {
+        sea = way;
+        seaLeg = Integer.MIN_VALUE;
+    }
+
+    /**
+     * {@link #seaStop} found no way on: does the group turn back instead of waiting there? A route when the world is
+     * not generated up to its next way point; one journey that may (see {@link #mayTurnBack}) whatever the reason -
+     * but only once.
+     */
+    public boolean shouldTurnBack() {
+        if (blockedLeg < 0 || sea == null) return false;
+        if (route) return sea.isUngenerated(blockedLeg);
+        return mayTurnBack && !turnedBack;
+    }
+
+    /**
+     * Turns the group around where its way ends. A route goes back and forth between the way points it can reach
+     * (round in a circle no longer); one journey goes its way back to where it set off - a messenger without having
+     * delivered his message, so on arrival he goes home.
+     */
+    public void turnBack() {
+        int leg = blockedLeg;
+        blockedLeg = -1;
+        seaLeg = Integer.MIN_VALUE;
+        if (route) {
+            // back to the way point the blocked leg came from, then to and fro without it
+            int from = cycle ? Math.floorMod(index - 1, Math.max(1, points.size())) : index - 1;
+            cycle = false;
+            returning = true;
+            index = Math.max(0, from);
+            return;
+        }
+        turnedBack = true;
+        int[] way = sea == null ? new int[0] : sea.leg(leg);
+        if (followsTarget()) {
+            // the errand failed: he heads back to where he was sent from (the fallback point), see targetLost
+            targetPlayer = null;
+            targetCompanion = null;
+            targetLost = true;
+            if (points.isEmpty() && way.length >= 2) points.add(new BlockPos(way[0], 0, way[1]));
+        } else if (way.length >= 2) {
+            points.clear();
+            points.add(new BlockPos(way[0], 0, way[1]));
+            index = 0;
+        }
     }
 
     /** @return the corner to make for from here: the end of the stretch of the way she is nearest to */
@@ -234,8 +305,16 @@ public class TravelPlan {
         for (int i = 0; i < packed.length; i++) packed[i] = points.get(i).asLong();
         tag.putLongArray("Points", packed);
         tag.putInt("Index", index);
-        tag.putDouble("Speed", speed);
         tag.putBoolean("Water", water);
+        if (!route && sea != null) {
+            tag.put("Sea", sea.save());
+            tag.putLong("WaySignature", waySignature);
+        }
+        if (!route) {
+            if (wayEnd != null) tag.putLong("WayEnd", wayEnd.asLong());
+            tag.putBoolean("MayTurnBack", mayTurnBack);
+            tag.putBoolean("TurnedBack", turnedBack);
+        }
         if (route) {
             tag.putBoolean("Route", true);
             tag.putBoolean("Cycle", cycle);
@@ -256,7 +335,6 @@ public class TravelPlan {
         plan.targetGoneSince = tag.contains("TargetGoneSince") ? tag.getLong("TargetGoneSince") : TARGET_PRESENT;
         for (long packed : tag.getLongArray("Points")) plan.points.add(BlockPos.of(packed));
         plan.index = tag.getInt("Index");
-        plan.speed = tag.getDouble("Speed");
         plan.water = tag.getBoolean("Water");
         plan.route = tag.getBoolean("Route");
         plan.cycle = tag.getBoolean("Cycle");
@@ -265,6 +343,10 @@ public class TravelPlan {
         plan.waiting = tag.getBoolean("Waiting");
         plan.waitUntil = tag.getLong("WaitUntil");
         if (tag.contains("Sea", 10)) plan.sea = SeaRoute.load(tag.getCompound("Sea"));
+        plan.waySignature = tag.getLong("WaySignature");
+        if (tag.contains("WayEnd")) plan.wayEnd = BlockPos.of(tag.getLong("WayEnd"));
+        plan.mayTurnBack = tag.getBoolean("MayTurnBack");
+        plan.turnedBack = tag.getBoolean("TurnedBack");
         return plan;
     }
 }

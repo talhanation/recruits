@@ -1,10 +1,11 @@
 package com.talhanation.recruits.network;
 
+import com.talhanation.recruits.entities.AbstractRecruitEntity;
+import com.talhanation.recruits.entities.ai.commander.ArmyTracker;
 import com.talhanation.recruits.Main;
 import com.talhanation.recruits.RecruitEvents;
 import com.talhanation.recruits.entities.AbstractLeaderEntity;
-import com.talhanation.recruits.entities.AbstractRecruitEntity;
-import com.talhanation.recruits.entities.ICompanion;
+import com.talhanation.recruits.entities.CommanderEntity;
 import com.talhanation.recruits.util.RecruitCommanderUtil;
 import com.talhanation.recruits.world.RecruitsGroup;
 import de.maxhenkel.corelib.net.Message;
@@ -58,16 +59,17 @@ public class MessageRemoveAssignedGroupFromCompanion implements Message<MessageR
         RecruitsGroup group = RecruitEvents.recruitsGroupsManager.getGroup(companionEntity.getGroup());
         if(group == null) return;
 
-        group.leaderUUID = null;
+        if (companionEntity.getUUID().equals(group.leaderUUID)) group.leaderUUID = null;
         companionEntity.setGroupUUID(group.getUUID());
 
+        // released: who is here listens to the owner again and holds where he stands; who is not loaded frees
+        // himself when he is, see AbstractRecruitEntity#checkLeaderBond
         if(companionEntity.getArmySize() > 0){
-            RecruitCommanderUtil.setRecruitsListen(companionEntity.army.getAllRecruitUnits(), true);
-            RecruitCommanderUtil.setRecruitsFollow(companionEntity.army.getAllRecruitUnits(), null);
-            RecruitCommanderUtil.setRecruitsHoldPos(companionEntity.army.getAllRecruitUnits());
-            RecruitCommanderUtil.setRecruitsMoveSpeed(companionEntity.army.getAllRecruitUnits(), 1F);
+            for (AbstractRecruitEntity recruit : companionEntity.army.getAllRecruitUnits()) ArmyTracker.free(recruit);
         }
         companionEntity.army = null;
+        // or his brain would take the soldiers who were just set free right back in
+        if (companionEntity instanceof CommanderEntity commander && commander.getCommanderBrain() != null) commander.getCommanderBrain().army.clear();
 
         ServerPlayer player = CompanionOrders.playerFor(companionEntity, sender);
         if (player == null) return;

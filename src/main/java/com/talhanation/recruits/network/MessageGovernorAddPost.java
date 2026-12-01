@@ -4,6 +4,7 @@ import com.talhanation.recruits.governor.ClaimGovernorData;
 import com.talhanation.recruits.governor.GovernorGarrison;
 import com.talhanation.recruits.governor.GovernorManager;
 import com.talhanation.recruits.governor.GovernorPackets;
+import com.talhanation.recruits.governor.ClaimHarbour;
 import com.talhanation.recruits.governor.GovernorPost;
 import com.talhanation.recruits.world.RecruitsClaim;
 import de.maxhenkel.corelib.net.Message;
@@ -70,6 +71,16 @@ public class MessageGovernorAddPost implements Message<MessageGovernorAddPost> {
             upkeepEntity = entity;
             pos = target.blockPosition();
         }
+        if (postType == GovernorPost.Type.HARBOUR) {
+            // on the water surface in the claim
+            BlockPos water = ClaimHarbour.surfaceWater(player.serverLevel(), pos.getX(), pos.getZ());
+            if (water == null) {
+                player.sendSystemMessage(Component.translatableWithFallback("chat.recruits.governor.post_no_water",
+                        "A harbour must lie on water that is at least 2 blocks deep."));
+                return;
+            }
+            pos = water;
+        }
         if (!GovernorManager.isInClaim(recruitsClaim, pos)) {
             player.sendSystemMessage(Component.translatable("chat.recruits.governor.post_outside"));
             return;
@@ -89,6 +100,11 @@ public class MessageGovernorAddPost implements Message<MessageGovernorAddPost> {
 
         GovernorPost post = data.addPost(postType, pos, upkeepEntity);
         player.sendSystemMessage(Component.translatable("chat.recruits.governor.post_added", post.getLabel(), post.getCoordinateString()));
+        if (postType == GovernorPost.Type.HARBOUR && ClaimHarbour.dockyardNear(player.serverLevel(), pos) == null) {
+            // ships are mended at a dockyard in reach of where they lie
+            player.sendSystemMessage(Component.translatableWithFallback("chat.recruits.governor.post_harbour_no_dockyard",
+                    "No dockyard within %s blocks of this harbour: a hull can only be mended by hand here.", (int) ClaimHarbour.dockyardRange()));
+        }
         GovernorPackets.sendUpdate(player, claim);
     }
 

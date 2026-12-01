@@ -4,6 +4,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
@@ -40,6 +41,11 @@ public class ClaimGovernorData {
 
     /** When the Governor takes village quests for his owner, see {@link #wantsQuest(int)}. 0 = never. */
     private int questMode;
+    /** The Governor sets and manages posts himself (walls, gates, patrols on the streets); a switch for the player. */
+    private boolean autoPosts = true;
+    /** When the automatic posts were planned last, and for which garrison (not saved: planned again after a restart). */
+    public long autoPostsPlannedAt = Long.MIN_VALUE;
+    public int autoPostsPlannedFor = -1;
     private long lastQuestDay = -1;
     /** Level of the Governor in office, for the garrison limit while he is not loaded. */
     private int governorLevel;
@@ -54,6 +60,12 @@ public class ClaimGovernorData {
     private final Map<String, List<String>> wantedUnits = new HashMap<>();
     /** Daily report that could not be delivered (owner offline), as component JSON. Sent at the next login. */
     private final List<String> pendingReport = new ArrayList<>();
+    /** Siege messages the owner missed (offline), as component JSON, oldest first. Sent at the next login. */
+    private final List<String> pendingNotices = new ArrayList<>();
+    /** Whom the pending notices are for: the owner of the Governor at the time (the claim may have fallen since). */
+    @Nullable
+    private UUID pendingNoticeOwner;
+    private static final int MAX_PENDING_NOTICES = 20;
 
     // one-time notifications ("einmal melden")
     public boolean treasuryMissingNotified;
@@ -282,6 +294,15 @@ public class ClaimGovernorData {
     /** Reputation thresholds of the quest modes: below this effective reputation the Governor takes quests. */
     private static final int[] QUEST_THRESHOLDS = {Integer.MIN_VALUE, 0, 25, 75};
 
+    public boolean isAutoPosts() {
+        return autoPosts;
+    }
+
+    public void setAutoPosts(boolean autoPosts) {
+        this.autoPosts = autoPosts;
+        this.autoPostsPlannedAt = Long.MIN_VALUE;
+    }
+
     public int getQuestMode() {
         return questMode;
     }
@@ -350,6 +371,29 @@ public class ClaimGovernorData {
         pendingReport.addAll(lines);
     }
 
+    public List<String> getPendingNotices() {
+        return pendingNotices;
+    }
+
+    @Nullable
+    public UUID getPendingNoticeOwner() {
+        return pendingNoticeOwner;
+    }
+
+    public void clearPendingNotices() {
+        pendingNotices.clear();
+        pendingNoticeOwner = null;
+    }
+
+    /** Keeps a message for the owner until his next login; only the newest {@value #MAX_PENDING_NOTICES} are kept. */
+    public void addPendingNotice(@Nullable UUID owner, Component message) {
+        if (owner == null) return;
+        if (!owner.equals(pendingNoticeOwner)) pendingNotices.clear();
+        pendingNoticeOwner = owner;
+        pendingNotices.add(Component.Serializer.toJson(message));
+        while (pendingNotices.size() > MAX_PENDING_NOTICES) pendingNotices.remove(0);
+    }
+
     public void setRecruitStatus(String status, Object arg) {
         this.recruitStatus = status;
         this.recruitStatusArg = arg == null ? "" : String.valueOf(arg);
@@ -387,6 +431,7 @@ public class ClaimGovernorData {
         tag.putInt("taxToday", taxToday);
         tag.putLong("lastTaxDay", lastTaxDay);
         tag.putInt("questMode", questMode);
+        tag.putBoolean("autoPosts", autoPosts);
         tag.putLong("lastQuestDay", lastQuestDay);
         tag.putInt("governorLevel", governorLevel);
         tag.putBoolean("treasuryNotified", treasuryMissingNotified);
@@ -413,6 +458,12 @@ public class ClaimGovernorData {
             ListTag report = new ListTag();
             for (String line : pendingReport) report.add(net.minecraft.nbt.StringTag.valueOf(line));
             tag.put("pendingReport", report);
+        }
+        if (!pendingNotices.isEmpty()) {
+            ListTag notices = new ListTag();
+            for (String line : pendingNotices) notices.add(net.minecraft.nbt.StringTag.valueOf(line));
+            tag.put("pendingNotices", notices);
+            if (pendingNoticeOwner != null) tag.putUUID("pendingNoticeOwner", pendingNoticeOwner);
         }
         return tag;
     }
@@ -448,6 +499,7 @@ public class ClaimGovernorData {
         data.taxToday = tag.getInt("taxToday");
         data.lastTaxDay = tag.contains("lastTaxDay") ? tag.getLong("lastTaxDay") : -1;
         data.setQuestMode(tag.getInt("questMode"));
+        data.autoPosts = !tag.contains("autoPosts") || tag.getBoolean("autoPosts");
         data.lastQuestDay = tag.contains("lastQuestDay") ? tag.getLong("lastQuestDay") : -1;
         data.governorLevel = tag.getInt("governorLevel");
         data.treasuryMissingNotified = tag.getBoolean("treasuryNotified");
@@ -465,6 +517,9 @@ public class ClaimGovernorData {
         }
         ListTag report = tag.getList("pendingReport", Tag.TAG_STRING);
         for (int i = 0; i < report.size(); i++) data.pendingReport.add(report.getString(i));
+        ListTag notices = tag.getList("pendingNotices", Tag.TAG_STRING);
+        for (int i = 0; i < notices.size(); i++) data.pendingNotices.add(notices.getString(i));
+        if (tag.hasUUID("pendingNoticeOwner")) data.pendingNoticeOwner = tag.getUUID("pendingNoticeOwner");
         return data;
     }
 

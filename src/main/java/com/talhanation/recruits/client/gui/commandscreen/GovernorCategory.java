@@ -7,6 +7,7 @@ import com.talhanation.recruits.client.governor.GovernorSnapshot;
 import com.talhanation.recruits.client.gui.CommandScreen;
 import com.talhanation.recruits.client.gui.group.RecruitsCommandButton;
 import com.talhanation.recruits.client.gui.widgets.PanelList;
+import com.talhanation.recruits.governor.ClaimHarbour;
 import com.talhanation.recruits.governor.GovernorPost;
 import com.talhanation.recruits.network.MessageGovernorAddPost;
 import com.talhanation.recruits.network.MessageGovernorRemovePost;
@@ -134,6 +135,26 @@ public class GovernorCategory implements ICommandCategory {
         addPostButton(screen, snapshot, colA, y + 20, GovernorPost.Type.TREASURY, target, isContainer);
         if (upkeepEntity != null) addUpkeepEntityButton(screen, snapshot, colB, y + 20, upkeepEntity);
         else addPostButton(screen, snapshot, colB, y + 20, GovernorPost.Type.UPKEEP, target, isContainer);
+        addHarbourButton(screen, snapshot, colA, y + 50, player.getCommandSenderWorld(), target);
+    }
+
+    /**
+     * Harbour: where the ships of the claim lie. The look goes to the water surface in the claim; a dockyard
+     * in reach of it mends the ships.
+     */
+    private void addHarbourButton(CommandScreen screen, GovernorSnapshot snapshot, int x, int y, Level level, @Nullable BlockPos target) {
+        GovernorPost.Type type = GovernorPost.Type.HARBOUR;
+        BlockPos water = target == null ? null : ClaimHarbour.surfaceWater(level, target.getX(), target.getZ());
+        boolean near = water != null && snapshot.chunks.contains(new ChunkPos(water));
+        BlockPos pos = water;
+        RecruitsCommandButton button = new RecruitsCommandButton(x, y, type.getDisplayName(),
+                press -> {
+                    if (pos != null) Main.SIMPLE_CHANNEL.sendToServer(new MessageGovernorAddPost(snapshot.claim, type, pos));
+                });
+        button.setTooltip(Tooltip.create(Component.translatableWithFallback("gui.recruits.governor.tooltip.post.harbour",
+                "Where the ships of this claim lie: look at the water in the claim. A captain with this claim as his home harbour moors here; a dockyard close to it mends his ship. Without a harbour post the best spot is chosen on its own.")));
+        button.active = near;
+        screen.addRenderableWidget(button);
     }
 
     private void addUpkeepEntityButton(CommandScreen screen, GovernorSnapshot snapshot, int x, int y, Entity entity) {
@@ -183,6 +204,7 @@ public class GovernorCategory implements ICommandCategory {
             case PATROL -> 0xFFFFFF40;
             case TREASURY -> 0xFFFFB000;
             case UPKEEP -> 0xFFB06030;
+            case HARBOUR -> 0xFF30C8E0;
         };
     }
 

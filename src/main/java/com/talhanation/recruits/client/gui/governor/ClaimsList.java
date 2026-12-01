@@ -13,7 +13,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
-/** List of the player's own claims (claims synced to the client whose owner is the player). */
+/** List of claims synced to the client; which of them, the screen decides (the Governor: the player's own). */
 @OnlyIn(Dist.CLIENT)
 public class ClaimsList extends ListScreenListBase<RecruitsClaimEntry> {
 
@@ -35,8 +35,8 @@ public class ClaimsList extends ListScreenListBase<RecruitsClaimEntry> {
     public void updateEntryList() {
         entries.clear();
         for (RecruitsClaim claim : ClientManager.recruitsClaims) {
-            if (claim == null || claim.isRemoved || claim.getPlayerInfo() == null) continue;
-            if (!player.getUUID().equals(claim.getPlayerInfo().getUUID())) continue;
+            if (claim == null || claim.isRemoved) continue;
+            if (!screen.showsClaim(claim, player)) continue;
             entries.add(new RecruitsClaimEntry(screen, claim));
         }
         updateFilter();

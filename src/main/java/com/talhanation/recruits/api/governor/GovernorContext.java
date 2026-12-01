@@ -8,6 +8,7 @@ import com.talhanation.recruits.governor.GovernorController;
 import com.talhanation.recruits.governor.GovernorGarrison;
 import com.talhanation.recruits.governor.GovernorHiring;
 import com.talhanation.recruits.governor.GovernorManager;
+import com.talhanation.recruits.governor.GovernorPost;
 import com.talhanation.recruits.world.RecruitsClaim;
 import com.talhanation.recruits.world.RecruitsHireTrade;
 import com.talhanation.recruits.world.RecruitsPlayerInfo;
@@ -136,6 +137,30 @@ public class GovernorContext {
     @Nullable
     public BlockPos getTreasuryPos() {
         return data.getTreasuryPos();
+    }
+
+    /**
+     * Makes the container at {@code pos} the treasury of the claim, e.g. the chest of a town hall a module built.
+     * The coins of the old treasury move along when it is loaded (what does not fit stays there).
+     * @return false if there is no container in the claim at that place (or it is not loaded)
+     */
+    public boolean setTreasury(BlockPos pos) {
+        if (!GovernorManager.isInClaim(claim, pos) || !level.isLoaded(pos)) return false;
+        Container target = GovernorGarrison.getContainer(level, pos);
+        if (target == null) return false;
+        BlockPos old = data.getTreasuryPos();
+        if (pos.equals(old)) return true;
+        if (old != null && level.isLoaded(old)) {
+            Container from = GovernorGarrison.getContainer(level, old);
+            if (from != null) {
+                int moved = GovernorGarrison.removeCurrency(from, GovernorGarrison.countCurrency(from));
+                int left = GovernorGarrison.addCurrency(target, moved);
+                if (left > 0) GovernorGarrison.addCurrency(from, left);
+            }
+        }
+        data.addPost(GovernorPost.Type.TREASURY, pos);
+        data.lastKnownTreasury = GovernorGarrison.countCurrency(target);
+        return true;
     }
 
     /** Coins in the treasury at the last check (the Governor counts them every few seconds). */

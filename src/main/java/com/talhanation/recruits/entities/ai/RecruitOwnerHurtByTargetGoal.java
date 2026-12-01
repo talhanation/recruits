@@ -20,7 +20,8 @@ public class RecruitOwnerHurtByTargetGoal extends TargetGoal {
     }
 
     public boolean canUse() {
-        if (this.recruit.isOwned()) {
+        // under a commander the commander decides whom his army fights
+        if (this.recruit.isOwned() && !this.recruit.isCommanded()) {
             LivingEntity livingentity = this.recruit.getOwner();
             if (livingentity == null) {
                 return false;

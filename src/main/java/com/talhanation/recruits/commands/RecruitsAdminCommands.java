@@ -579,6 +579,33 @@ public class RecruitsAdminCommands {
                         )
                 )
                 .then(Commands.literal("debugManager")
+                        // every journey: out of the world and walking in it, see SimulatedTravelManager#describe
+                        .then(Commands.literal("listTravels")
+                                .executes((context) -> {
+                                    SimulatedTravelManager manager = SimulatedTravelManager.get();
+                                    if (manager == null) {
+                                        context.getSource().sendFailure(Component.literal("Simulated travel is not running."));
+                                        return 0;
+                                    }
+                                    for (Component line : manager.describe(context.getSource().getServer())) {
+                                        context.getSource().sendSuccess(() -> line, false);
+                                    }
+                                    return 1;
+                                })
+                        )
+                        // every village: inhabitants, nobles wanted, candidates - why a noble is elected or not
+                        .then(Commands.literal("listVillages")
+                                .executes((context) -> {
+                                    if (com.talhanation.recruits.VillageEvents.villageManager == null) {
+                                        context.getSource().sendFailure(Component.literal("Villages are not loaded."));
+                                        return 0;
+                                    }
+                                    for (String line : com.talhanation.recruits.VillageEvents.villageManager.describe(context.getSource().getLevel())) {
+                                        context.getSource().sendSuccess(() -> Component.literal(line), false);
+                                    }
+                                    return 1;
+                                })
+                        )
                         .then(Commands.literal("spawnFromEgg")
                                 .then(Commands.argument("Amount", IntegerArgumentType.integer(0))
                                         .executes((context) -> {

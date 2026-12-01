@@ -159,6 +159,8 @@ public class CommandScreen extends ScreenBase<CommandMenu> {
         });
         addRenderableWidget(groupButton);
         groupButton.active = !group.isDisabled();
+        // the soldiers listen to their leader: an order to this group goes to him, and they follow him
+        if (group.leaderUUID != null) groupButton.setTooltip(Tooltip.create(TOOLTIP_WITH_LEADER));
 
         this.groupButtons.add(groupButton);
     }
@@ -319,6 +321,9 @@ public class CommandScreen extends ScreenBase<CommandMenu> {
     private List<RecruitsGroup> getActiveGroups() {
         return new ArrayList<>(this.getGroups().stream().filter(group -> !group.isDisabled()).toList());
     }
+
+    private static final Component TOOLTIP_WITH_LEADER = Component.translatableWithFallback("gui.recruits.command.tooltip.group_with_leader",
+            "This group follows its leader: orders go to him, the soldiers follow him. Release it in his screen to command them yourself.");
 
     private static MutableComponent TEXT_ATTACK(String group_string) {
         return Component.translatable("chat.recruits.command.attack", group_string);

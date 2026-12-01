@@ -170,13 +170,14 @@ public class RecruitCommanderUtil {
      * @param upkeepPos The position for upkeep.
      * @param upkeepUUID The UUID of the upkeep entity.
      */
-    public static void setRecruitsUpkeep(List<AbstractRecruitEntity> recruits, BlockPos upkeepPos, UUID upkeepUUID) {
+    /** The upkeep is a container (upkeepPos) or an entity with an inventory (upkeepUUID, e.g. a storage area); either may be null. */
+    public static void setRecruitsUpkeep(List<AbstractRecruitEntity> recruits, @Nullable BlockPos upkeepPos, @Nullable UUID upkeepUUID) {
         if(recruits == null || recruits.isEmpty()) return;
         for (AbstractRecruitEntity recruit : recruits) {
             if (recruit != null && recruit.isAlive()) {
                 recruit.clearUpkeepEntity();
                 recruit.clearUpkeepPos();
-                recruit.setUpkeepPos(upkeepPos);
+                if (upkeepPos != null) recruit.setUpkeepPos(upkeepPos);
                 recruit.setUpkeepUUID(Optional.ofNullable(upkeepUUID));
                 recruit.setUpkeepTimer(0);
                 recruit.setTarget(null);

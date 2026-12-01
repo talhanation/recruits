@@ -56,7 +56,8 @@ public class RecruitsClaimEntry extends ListScreenEntryBase<RecruitsClaimEntry> 
         guiGraphics.drawString(minecraft.font, info, textX, lineY + 11, INFO_COLOR, false);
 
         IClaimSelection.ClaimStatus status = screen.getStatus(claim);
-        Component statusText = switch (status) {
+        Component custom = screen.getStatusText(claim, status);
+        Component statusText = custom != null ? custom : switch (status) {
             case FREE -> Component.translatable("gui.recruits.governor.claim_list.free");
             case CURRENT -> Component.translatable("gui.recruits.governor.claim_list.current");
             case TAKEN -> Component.translatable("gui.recruits.governor.claim_list.taken", screen.getGovernorName(claim));

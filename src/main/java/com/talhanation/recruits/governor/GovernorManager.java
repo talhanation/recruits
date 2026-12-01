@@ -345,12 +345,21 @@ public class GovernorManager {
             tag.putInt("repTier", NobleReputation.getTier(reputation).ordinal());
         }
 
-        NobleQuestProgress progress = villageManager.getActiveQuest(owner);
-        if (progress != null && !progress.isExpired(level.getGameTime())) {
-            boolean here = false;
+        // the owner's mission from this claim, else his first one
+        NobleQuestProgress progress = null;
+        boolean here = false;
+        for (NobleQuestProgress active : villageManager.getActiveQuests(owner)) {
+            if (active.isExpired(level.getGameTime())) continue;
+            boolean ofClaim = false;
             for (RecruitsVillage claimVillage : getVillages(claim)) {
-                if (claimVillage.getId().equals(progress.villageId)) here = true;
+                if (claimVillage.getId().equals(active.villageId)) ofClaim = true;
             }
+            if (progress == null || (ofClaim && !here)) {
+                progress = active;
+                here = ofClaim;
+            }
+        }
+        if (progress != null) {
             tag.putString("questText", Component.Serializer.toJson(progress.quest.getDescription()));
             tag.putInt("questProgress", progress.progress);
             tag.putInt("questCount", progress.quest.count);
@@ -380,9 +389,16 @@ public class GovernorManager {
         online.sendSystemMessage(message);
     }
 
-    /** Reports that waited for the owner (he was offline at the meeting). */
+    /** Reports that waited for the owner (he was offline at the meeting), and the siege messages he missed. */
     public void deliverPendingReports(ServerPlayer player) {
         for (ClaimGovernorData data : getAll()) {
+            if (!data.getPendingNotices().isEmpty() && player.getUUID().equals(data.getPendingNoticeOwner())) {
+                for (String json : data.getPendingNotices()) {
+                    Component line = Component.Serializer.fromJson(json);
+                    if (line != null) player.sendSystemMessage(line);
+                }
+                data.clearPendingNotices();
+            }
             if (data.getPendingReport().isEmpty() || !player.getUUID().equals(data.getGovernorOwner())) continue;
             List<Component> lines = new ArrayList<>();
             for (String json : data.getPendingReport()) {
@@ -578,8 +594,9 @@ public class GovernorManager {
         tag.putInt("nobles", nobles);
         int nobleMax = RecruitsServerConfig.NobleMaxPerVillage.get() * villages.size();
         tag.putInt("nextNobleAt", villages.isEmpty() || nobles >= nobleMax ? -1
-                : RecruitsServerConfig.NobleMinInhabitants.get() + RecruitsServerConfig.NobleInhabitantsPerAdditional.get() * nobles);
+                : RecruitsServerConfig.NobleMinInhabitants.get() + 1 + RecruitsServerConfig.NobleInhabitantsPerAdditional.get() * nobles);
         tag.putInt("questMode", data.getQuestMode());
+        tag.putBoolean("autoPosts", data.isAutoPosts());
         writeVillageReputation(tag, level, claim, data);
         tag.putInt("taxLevel", data.getTaxLevel());
         tag.putInt("taxToday", data.getTaxToday(day));

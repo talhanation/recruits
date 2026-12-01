@@ -383,6 +383,13 @@ public class CommandEvents {
         for (int i = 0; i < list.size(); i++) {
             AbstractRecruitEntity recruit = list.get(i);
             LivingEntity target = validTargets.get(i % validTargets.size());
+            // a commander with an army does not run there alone: he leads his army against them
+            if (recruit instanceof CommanderEntity commander && commander.getCommanderBrain() != null
+                    && !commander.getCommanderBrain().army.units().isEmpty()) {
+                LivingEntity pointed = !targets.isEmpty() && validTargets.contains(targets.get(0)) ? targets.get(0) : target;
+                commander.getCommanderBrain().orderAttack(pointed);
+                continue;
+            }
             recruit.setTarget(target);
             recruit.setHoldPos(getEngageHoldPos(recruit, target));
             recruit.setFollowState(3);
@@ -748,15 +755,9 @@ public class CommandEvents {
     }
 
     /** Home harbour for a captain: where his ship lies now. The player is the sender, see MessageCaptainHarbour. */
-    public static void onHarbourCommand(@Nullable ServerPlayer player, CaptainEntity captain) {
-        Entity ship = captain.getVehicle();
-        if (!captain.isSteeringShip() || ship == null) {
-            if (player != null) player.sendSystemMessage(Component.translatable("chat.recruits.text.captain_harbour_no_ship", captain.getName().getString()));
-            return;
-        }
-        int surfaceY = ShipPathfinder.surfaceY(ship.level(), ship.getX(), ship.getY(), ship.getZ());
-        captain.setHarbourPos(BlockPos.containing(ship.getX(), surfaceY, ship.getZ()));
-        if (player != null) player.sendSystemMessage(Component.translatable("chat.recruits.text.captain_harbour_set", captain.getName().getString()));
+    public static void onHarbourCommand(@Nullable ServerPlayer player, CaptainEntity captain, UUID claim) {
+        // a claim of his faction with water at most 3 chunks away: see CaptainEntity#chooseHomeClaim
+        captain.chooseHomeClaim(claim, player);
     }
 
     /** A captain sails back to his home harbour along the recorded way. */

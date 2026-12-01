@@ -37,7 +37,9 @@ public class RecruitWanderGoal extends Goal {
         boolean fleeing = !recruit.getFleeing();
         boolean needFood = !recruit.needsToGetFood();
         boolean mount = !recruit.getShouldMount();
-        return state && target && rest && move && protect && follow && fleeing && needFood && mount;
+        // under a commander a soldier without an enemy waits for the next one instead of strolling over the battlefield
+        boolean free = !recruit.isCommanded();
+        return state && target && rest && move && protect && follow && fleeing && needFood && mount && free;
     }
     public boolean canUse() {
         long i = this.recruit.getCommandSenderWorld().getGameTime();

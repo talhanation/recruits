@@ -27,6 +27,8 @@ public class RecruitHurtByTargetGoal extends HurtByTargetGoal {
         LivingEntity livingentity = this.recruit.getLastHurtByMob();
 
         if (i != this.timestamp && livingentity != null) {
+            // under a commander nobody runs off after whoever hit him from afar - the commander sends them
+            if (this.recruit.isCommanded() && livingentity.distanceToSqr(this.recruit) > AbstractRecruitEntity.COMMANDED_SELF_DEFENCE * AbstractRecruitEntity.COMMANDED_SELF_DEFENCE) return false;
             return this.canAttack(livingentity, HURT_BY_TARGETING) && (recruit.getState() != 3) && !(this.recruit.getTeam() != null && this.recruit.getTeam().isAlliedTo(livingentity.getTeam()) && !this.recruit.getTeam().isAllowFriendlyFire());
         }
         return false;
@@ -44,7 +46,7 @@ public class RecruitHurtByTargetGoal extends HurtByTargetGoal {
         this.targetMob = this.recruit.getTarget();
         this.timestamp = this.recruit.getLastHurtByMobTimestamp();
         this.unseenMemoryTicks = 300;
-        if (this.alertSameType) {
+        if (this.alertSameType && !this.recruit.isCommanded()) {
             this.alertOthers();
         }
 

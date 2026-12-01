@@ -20,8 +20,16 @@ public class MessageToClientOpenMessengerAnswerScreen implements Message<Message
     public String message;
     public CompoundTag nbt;
     public UUID recruitUUID;
+    /** Empty: the target player reads the message. Else the owner reads the answer this player wrote. */
+    public String replyFrom = "";
 
     public MessageToClientOpenMessengerAnswerScreen() {
+    }
+
+    /** For the owner: the answer the messenger brought back, see {@link MessengerAnswerScreen}. */
+    public MessageToClientOpenMessengerAnswerScreen(MessengerEntity messenger, String reply, RecruitsPlayerInfo from, String fromName) {
+        this(messenger, reply, from);
+        this.replyFrom = fromName == null || fromName.isEmpty() ? from.getName() : fromName;
     }
 
     public MessageToClientOpenMessengerAnswerScreen(MessengerEntity messenger, String message, RecruitsPlayerInfo playerInfo) {
@@ -46,7 +54,9 @@ public class MessageToClientOpenMessengerAnswerScreen implements Message<Message
                 .stream()
                 .filter(Entity::isAlive)
                 .findAny()
-                .ifPresent(recruit -> Minecraft.getInstance().setScreen(new MessengerAnswerScreen(recruit, player, message, RecruitsPlayerInfo.getFromNBT(nbt))));
+                .ifPresent(recruit -> Minecraft.getInstance().setScreen(replyFrom.isEmpty()
+                        ? new MessengerAnswerScreen(recruit, player, message, RecruitsPlayerInfo.getFromNBT(nbt))
+                        : MessengerAnswerScreen.reply(recruit, player, message, RecruitsPlayerInfo.getFromNBT(nbt), replyFrom)));
     }
 
     @Override
@@ -54,6 +64,7 @@ public class MessageToClientOpenMessengerAnswerScreen implements Message<Message
         this.message = buf.readUtf();
         this.nbt = buf.readNbt();
         this.recruitUUID = buf.readUUID();
+        this.replyFrom = buf.readUtf();
         return this;
     }
 
@@ -62,5 +73,6 @@ public class MessageToClientOpenMessengerAnswerScreen implements Message<Message
         buf.writeUtf(message);
         buf.writeNbt(nbt);
         buf.writeUUID(recruitUUID);
+        buf.writeUtf(replyFrom);
     }
 }

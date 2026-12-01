@@ -46,7 +46,17 @@ public class RecruitUpkeepPosGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        return recruit.needsToGetFood() && recruit.getUpkeepPos() != null;
+        return recruit.needsToGetFood() && recruit.getUpkeepPos() != null && mayGoAlone(recruit);
+    }
+
+    /**
+     * Under a commander nobody goes to the upkeep on his own: the commander sends them when it is near (forced
+     * upkeep). Otherwise every soldier would walk off, find the far upkeep of the claim "not in range", tell the
+     * owner and forget it - each one of them, every time the commander sets a new upkeep.
+     */
+    static boolean mayGoAlone(AbstractRecruitEntity recruit) {
+        if (recruit.forcedUpkeep) return true;
+        return !recruit.isCommanded() && !(recruit instanceof com.talhanation.recruits.entities.CommanderEntity);
     }
 
     @Override

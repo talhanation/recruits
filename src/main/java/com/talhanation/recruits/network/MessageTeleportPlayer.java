@@ -29,7 +29,8 @@ public class MessageTeleportPlayer implements Message<MessageTeleportPlayer> {
         ServerPlayer player = context.getSender();
 
         if (player == null || this.pos == null) return;
-        if (!player.isCreative() || !player.hasPermissions(2)) return;
+        // admins in creative or spectator mode
+        if (!(player.isCreative() || player.isSpectator()) || !player.hasPermissions(2)) return;
 
         ServerLevel level = player.serverLevel();
         BlockPos corrected = resolveTeleportPos(level, this.pos);

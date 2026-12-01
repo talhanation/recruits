@@ -28,16 +28,33 @@ public class NobleVillageInfo {
     public int effectiveReputation;
 
     public boolean questsActive;
+    /** Die Missionen dieses Nobles. */
     public final List<NobleQuest> offers = new ArrayList<>();
+    /** Schon angenommen und erledigt (oder abgebrochen): heute nicht mehr. */
     public final List<Boolean> offerTaken = new ArrayList<>();
 
+    /** Aktive Missionen des Spielers bei diesem Noble (und Boten, die hier abgeben). */
+    public final List<Active> active = new ArrayList<>();
+    /** Aktive Missionen des Spielers insgesamt. */
+    public int activeTotal;
+
+    public record Active(NobleQuest quest, int progress, boolean completed, boolean turnInHere, long ticksLeft) {
+    }
+
+    public void addOffer(NobleQuest offer, boolean taken) {
+        offers.add(offer);
+        offerTaken.add(taken);
+    }
+
+    public void addActive(NobleQuest quest, int progress, boolean completed, boolean turnInHere, long ticksLeft) {
+        active.add(new Active(quest, progress, completed, turnInHere, ticksLeft));
+    }
+
     @Nullable
-    public NobleQuest activeQuest;
-    public int activeProgress;
-    public boolean activeCompleted;
-    /** Der aktive Auftrag gehört zum Dorf dieses Nobles. */
-    public boolean activeQuestHere;
-    public long activeTicksLeft;
+    public Active getActive(UUID questId) {
+        for (Active entry : active) if (entry.quest().id.equals(questId)) return entry;
+        return null;
+    }
 
     public NobleReputation.Tier getTier() {
         return reputationActive ? NobleReputation.getTier(effectiveReputation) : NobleReputation.Tier.NEUTRAL;
@@ -53,6 +70,11 @@ public class NobleVillageInfo {
 
     public boolean isTradeLevelUnlocked(int tradeLevel) {
         return !reputationActive || NobleReputation.isTradeLevelUnlocked(effectiveReputation, tradeLevel);
+    }
+
+    /** Arbeitslose, die das Dorf für ein Anheuern dieses Spielers braucht. */
+    public int getMinJobless() {
+        return reputationActive && hasVillage ? NobleReputation.getMinJobless(effectiveReputation) : NobleReputation.DEFAULT_MIN_JOBLESS;
     }
 
     public void toBytes(FriendlyByteBuf buf) {
@@ -75,14 +97,15 @@ public class NobleVillageInfo {
             buf.writeBoolean(i < offerTaken.size() && offerTaken.get(i));
         }
 
-        buf.writeBoolean(activeQuest != null);
-        if (activeQuest != null) {
-            activeQuest.toBytes(buf);
-            buf.writeVarInt(activeProgress);
-            buf.writeBoolean(activeCompleted);
-            buf.writeBoolean(activeQuestHere);
-            buf.writeLong(activeTicksLeft);
+        buf.writeVarInt(active.size());
+        for (Active entry : active) {
+            entry.quest().toBytes(buf);
+            buf.writeVarInt(entry.progress());
+            buf.writeBoolean(entry.completed());
+            buf.writeBoolean(entry.turnInHere());
+            buf.writeLong(entry.ticksLeft());
         }
+        buf.writeVarInt(activeTotal);
     }
 
     public static NobleVillageInfo fromBytes(FriendlyByteBuf buf) {
@@ -106,13 +129,16 @@ public class NobleVillageInfo {
             info.offerTaken.add(buf.readBoolean());
         }
 
-        if (buf.readBoolean()) {
-            info.activeQuest = NobleQuest.fromBytes(buf);
-            info.activeProgress = buf.readVarInt();
-            info.activeCompleted = buf.readBoolean();
-            info.activeQuestHere = buf.readBoolean();
-            info.activeTicksLeft = buf.readLong();
+        int activeCount = buf.readVarInt();
+        for (int i = 0; i < activeCount; i++) {
+            NobleQuest quest = NobleQuest.fromBytes(buf);
+            int progress = buf.readVarInt();
+            boolean completed = buf.readBoolean();
+            boolean here = buf.readBoolean();
+            long ticksLeft = buf.readLong();
+            info.addActive(quest, progress, completed, here, ticksLeft);
         }
+        info.activeTotal = buf.readVarInt();
         return info;
     }
 }

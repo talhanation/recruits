@@ -2,8 +2,11 @@ package com.talhanation.recruits.entities;
 
 import com.talhanation.recruits.world.SeaRoute;
 import com.talhanation.recruits.world.TravelPlan;
+import com.talhanation.recruits.world.SimulatedTravelManager;
 import net.minecraft.world.entity.Entity;
 import com.talhanation.recruits.Main;
+import com.talhanation.recruits.RecruitEvents;
+import com.talhanation.recruits.world.RecruitsGroup;
 import com.talhanation.recruits.compat.smallships.SmallShipsBridge;
 import com.talhanation.recruits.entities.ai.controller.IAttackController;
 import com.talhanation.recruits.inventory.PatrolLeaderContainer;
@@ -98,6 +101,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
 
     public void addAdditionalSaveData(CompoundTag nbt) {
         super.addAdditionalSaveData(nbt);
+        if (this.landRoute != null) nbt.put("LandRoute", this.landRoute.save());
         nbt.putInt("waypoint_index", this.getWaypointIndex());
         nbt.putInt("wait_time_in_min", this.getWaitTimeInMin());
         nbt.putInt("waiting_time", this.waitingTime);
@@ -153,6 +157,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
 
     public void readAdditionalSaveData(CompoundTag nbt) {
         super.readAdditionalSaveData(nbt);
+        if (nbt.contains("LandRoute", 10)) this.landRoute = SeaRoute.load(nbt.getCompound("LandRoute"));
 
         this.setWaypointIndex(nbt.getInt("waypoint_index"));
         this.setWaitTimeInMin(nbt.getInt("wait_time_in_min"));
@@ -164,7 +169,8 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         this.waitingTime = nbt.getInt("waiting_time");
         this.waitForRecruitsUpkeepTime = nbt.getInt("waitForRecruitsUpkeepTime");
         this.setInfoMode(nbt.getByte("infoMode"));
-        this.ownerName = nbt.getString("ownerName");
+        // written as "OwnerName" - it used to be read as "ownerName" and was empty after every reload
+        this.ownerName = nbt.contains("OwnerName") ? nbt.getString("OwnerName") : nbt.getString("ownerName");
         this.setPatrolSpeed(nbt.getByte("patrolSpeed"));
         this.setEnemyAction(nbt.getByte("enemyAction"));
         if (nbt.hasUUID("routeId")) this.setRouteID(nbt.getUUID("routeId"));
@@ -219,12 +225,15 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         if(waitForRecruitsUpkeepTime > 0) waitForRecruitsUpkeepTime--;
 
         if(checkEnemyTimer == 0){
-            checkEnemyTimer = 200;
+            checkEnemyTimer = this.getEnemyCheckInterval();
             checkForPotentialEnemies();
         }
 
         if(this.tickCount % 20 == 0) this.syncTravelPlan();
         if(this.army != null && this.tickCount % 200 == 0) this.army.resolveMissing();
+
+        // the commander runs on his state machines instead of the switch below, see CommanderBrain
+        if(this.tickOwnBrain()) return;
 
         double distance = 0D;
         if(currentWaypoint != null) distance = this.distanceToSqr(currentWaypoint.getX(), currentWaypoint.getY(), currentWaypoint.getZ());
@@ -346,6 +355,41 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         }
     }
 
+    ///////////////////////////////////OWN BRAIN/////////////////////////////////////////
+    // What a leader with his own brain needs from the patrol below (CommanderEntity with its CommanderBrain).
+
+    /**
+     * Called every server tick after the timers and the look around.
+     * @return true: this leader ran his patrol himself, the switch in {@link #tick()} is skipped
+     */
+    protected boolean tickOwnBrain() {
+        return false;
+    }
+
+    /** Hit with less than a quarter of his health left: a leader turns his patrol around. */
+    protected void onLowHealth() {
+        if (state != State.RETREATING) this.setPatrolState(State.RETREATING);
+    }
+
+    /** Counts the wait at the current waypoint on. @return true once it is over */
+    public boolean waitAtWaypoint(int ticks) {
+        this.waitingTime += ticks;
+        return this.waitingTime > waitSecondsAt(getWaypointIndex()) * 20;
+    }
+
+    public void resetWaypointWait() {
+        this.waitingTime = 0;
+    }
+
+    /** Ticks until the resupply is over (while resupplying) or until the next one is due. */
+    public int getUpkeepWait() {
+        return this.waitForRecruitsUpkeepTime;
+    }
+
+    public void setUpkeepWait(int ticks) {
+        this.waitForRecruitsUpkeepTime = ticks;
+    }
+
     ///////////////////////////////////SIMULATED PATROL/////////////////////////////////////////
     // A patrol far from every player carries on as a simulation (SimulatedTravelManager): the leader and his army are
     // taken out of the world, only their position moves along the route, and they are put back where a player can
@@ -368,13 +412,119 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         return null;
     }
 
+    ///////////////////////////////////LAND ROUTE/////////////////////////////////////////
+    // On foot or on horseback the simulated journey does not go in a straight line either: the way over land is
+    // found once in the background when the route is given (or a mission sets off), see SeaRoutePlanner. No deep
+    // water (more than 2 blocks), no lava, no cliffs, only explored land. In the world the pathfinder walks as before.
+
+    /** The way over land along the patrol route, see {@link #currentLandRoute()}. */
+    @Nullable
+    private SeaRoute landRoute;
+    private long landRequested;
+    private boolean landRequestedOnce;
+
+    /** What the land route was found for: the way points, round in a circle or not. */
+    private long landSignature() {
+        return 31L * (31L * WAYPOINTS.hashCode() + (this.getCycle() ? 1 : 0)) + 7L;
+    }
+
+    /** On foot or horseback: the way over land along the route. Null: none (yet), out of the world the straight line it is. */
+    @Nullable
+    protected SeaRoute currentLandRoute() {
+        long signature = this.landSignature();
+        if (this.landRoute != null && this.landRoute.signature == signature) return this.landRoute;
+        if (this.landRequested == signature && this.landRequestedOnce) return null; // being looked for
+        SimulatedTravelManager manager = SimulatedTravelManager.get();
+        if (manager == null || WAYPOINTS.size() < 2) return null;
+        this.landRequested = signature;
+        this.landRequestedOnce = true;
+        manager.planLandRoute(this, WAYPOINTS, this.getCycle(), signature);
+        return null;
+    }
+
+    /** One journey to this point (a mission), starting here; its way over land is asked for in startTravel. */
+    private TravelPlan missionPlan(BlockPos target) {
+        return TravelPlan.toPoint(target);
+    }
+
+    /** A mission that finds no way to its target gives up, see onJourneyBlocked. */
+    @Override
+    protected boolean mayTurnBack(TravelPlan plan) {
+        return !plan.route;
+    }
+
+    @Override
+    protected void onJourneyBlocked(boolean ungenerated) {
+        this.tellOwner(ungenerated
+                ? Component.translatableWithFallback("chat.recruits.text.leader_world_not_generated_target",
+                    "%s: The world is not generated up to the target, we turn back.", this.getName().getString())
+                : Component.translatableWithFallback("chat.recruits.text.leader_no_land_way",
+                    "%s: No way over land leads to the target, we turn back.", this.getName().getString()));
+    }
+
+    @Override
+    public void onLandRoute(SeaRoute route) {
+        TravelPlan plan = this.getTravelPlan();
+        // the way of the journey he is on right now
+        if (plan != null && !plan.route && plan.waySignature == route.signature) {
+            super.onLandRoute(route);
+            return;
+        }
+        if (route.signature != this.landSignature()) return; // the route was changed meanwhile
+        this.landRoute = route;
+        this.reportBlockedLegs(route, "chat.recruits.text.leader_no_land_route", "%s: No way over land leads to way point %s.");
+    }
+
+    /**
+     * Way points the route does not lead to, told once so the route can be put right: where no way leads there
+     * (the group waits at the end of the way), and where the world is not generated (there it turns back and goes
+     * to and fro between the way points it reaches).
+     */
+    protected void reportBlockedLegs(SeaRoute route, String noWayKey, String noWayFallback) {
+        StringBuilder noWay = new StringBuilder(), ungenerated = new StringBuilder();
+        for (int leg = 0; leg < route.legs(); leg++) {
+            if (!route.isPartial(leg)) continue;
+            StringBuilder list = route.isUngenerated(leg) ? ungenerated : noWay;
+            if (list.length() > 0) list.append(", ");
+            list.append((leg + 1) % WAYPOINTS.size() + 1);
+        }
+        String name = this.getName().getString();
+        if (noWay.length() > 0) this.tellOwner(Component.translatableWithFallback(noWayKey, noWayFallback, name, noWay.toString()));
+        if (ungenerated.length() > 0) this.tellOwner(Component.translatableWithFallback("chat.recruits.text.leader_world_not_generated_route",
+                "%s: The world is not generated up to way point %s, there we turn back.", name, ungenerated.toString()));
+    }
+
+    protected void tellOwner(Component message) {
+        Player owner = this.getOwner();
+        if (owner != null) owner.sendSystemMessage(message);
+    }
+
     private int waitSecondsAt(int index) {
         if (index < WAYPOINT_WAIT_SECONDS.size()) return WAYPOINT_WAIT_SECONDS.get(index);
         return getWaitTimeInMin() * 60;
     }
 
+    /**
+     * Where a march outside of a patrol is going that may go on out of the world (a mission of a commander), null:
+     * none. One point, no route: arrived out of sight of every player the group waits there out of the world.
+     */
+    @Nullable
+    protected BlockPos missionTravelTarget() {
+        return null;
+    }
+
     /** Once a second: the plan says where the patrol stands in its route, so it can leave the world at any moment. */
     private void syncTravelPlan() {
+        BlockPos mission = this.missionTravelTarget();
+        if (mission != null) {
+            TravelPlan plan = this.getTravelPlan();
+            if (plan == null || plan.route || plan.followsTarget() || plan.points.size() != 1 || !plan.points.get(0).equals(mission)) {
+                plan = this.missionPlan(mission);
+                this.startTravel(plan);
+            }
+            plan.water = this.travelsOnWater();
+            return;
+        }
         if (!this.canPatrolTravel()) {
             if (this.isTravelling()) this.stopTravel();
             return;
@@ -396,7 +546,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         plan.cycle = this.getCycle();
         plan.returning = this.returning;
         plan.water = this.travelsOnWater();
-        plan.sea = plan.water ? this.currentSeaRoute() : null;
+        plan.sea = plan.water ? this.currentSeaRoute() : this.currentLandRoute();
         plan.waiting = state == State.WAITING;
         if (plan.waiting && this.getServer() != null) {
             int left = Math.max(0, waitSecondsAt(plan.index) * 20 - this.waitingTime);
@@ -435,6 +585,8 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
     protected void onTravelResumed() {
         TravelPlan plan = this.getTravelPlan();
         if (plan == null || !plan.route) return;
+        // a land route that was found while he was away came with the travel plan
+        if (!plan.water && plan.sea != null && plan.sea.signature == this.landSignature()) this.landRoute = plan.sea;
 
         if (this.army != null) this.army.initRecruits(true);
         this.takeOverTravelPlan(plan);
@@ -500,6 +652,11 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
      */
     protected boolean leadsOwnFight() {
         return false;
+    }
+
+    /** Ticks between two looks for enemies, see {@link #checkForPotentialEnemies()}. */
+    protected int getEnemyCheckInterval() {
+        return 200;
     }
 
     protected void checkForPotentialEnemies() {
@@ -579,10 +736,12 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         waitForRecruitsUpkeepTime = 0;
         this.retreating = false;
         this.waitingTime = 0;
+        if(army == null) return;
         RecruitCommanderUtil.setRecruitsClearTargets(army.getAllRecruitUnits());
 
-        Vec3 forward = this.position().normalize().vectorTo(this.currentWaypoint.getCenter().normalize());
-        FormationUtils.squareFormation(forward, army.getAllRecruitUnits(), this.position().normalize(), 1.25);
+        // the direction to the waypoint - normalizing the positions themselves gave no direction at all
+        Vec3 forward = this.currentWaypoint == null ? Vec3.directionFromRotation(0.0F, this.getYRot()) : this.position().vectorTo(this.currentWaypoint.getCenter()).normalize();
+        FormationUtils.squareFormation(forward, army.getAllRecruitUnits(), this.position(), 1.25);
 
         RecruitCommanderUtil.setRecruitsShields(army.getAllRecruitUnits(),false);
     }
@@ -620,7 +779,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         this.state = state;
     }
 
-    private void sendInfoAboutTarget(LivingEntity target) {
+    public void sendInfoAboutTarget(LivingEntity target) {
         InfoMode infoMode = InfoMode.fromIndex(getInfoMode());
         if(this.getOwner() != null && infoCooldown == 0 && infoMode != InfoMode.NONE){
             if((infoMode == InfoMode.ALL || infoMode == InfoMode.HOSTILE) && (target.getType().getCategory() == MobCategory.MONSTER || target instanceof Pillager)){
@@ -634,7 +793,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
         }
     }
 
-    private boolean hasIndex(){
+    public boolean hasIndex(){
         return !WAYPOINTS.isEmpty() && WAYPOINTS.size() > getWaypointIndex();
     }
 
@@ -829,7 +988,7 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
     }
 
     /** Re-resolves the current waypoint's Y once its chunk is loaded on the server. */
-    private void refreshCurrentWaypointY() {
+    public void refreshCurrentWaypointY() {
         if (currentWaypoint == null || !hasIndex()) return;
         if (!this.getCommandSenderWorld().hasChunkAt(currentWaypoint)) return;
 
@@ -1014,13 +1173,22 @@ public abstract class AbstractLeaderEntity extends AbstractChunkLoaderEntity imp
             RecruitCommanderUtil.setRecruitsWanderFreely(army.getAllRecruitUnits());
             RecruitCommanderUtil.setRecruitsListen(army.getAllRecruitUnits(), true);
         }
+        // the group is the owner's again; who of it is not loaded frees himself when he is
+        if (!this.level().isClientSide() && this.getGroup() != null && RecruitEvents.recruitsGroupsManager != null) {
+            RecruitsGroup group = RecruitEvents.recruitsGroupsManager.getGroup(this.getGroup());
+            if (group != null && this.getUUID().equals(group.leaderUUID)) {
+                group.leaderUUID = null;
+                if (this.getOwnerUUID() != null && this.level() instanceof ServerLevel serverLevel) {
+                    RecruitEvents.recruitsGroupsManager.broadCastGroupsToPlayer(serverLevel, this.getOwnerUUID());
+                }
+            }
+        }
     }
 
     @Override
     public boolean hurt(@NotNull DamageSource dmg, float amt) {
-        if (this.getMaxHealth() * 0.25 > this.getHealth() && state != State.RETREATING) {
-            this.state = State.RETREATING;
-        }
+        // through setPatrolState: the state used to be set directly, the client and prevState never heard of it
+        if (this.getMaxHealth() * 0.25 > this.getHealth()) this.onLowHealth();
         return super.hurt(dmg, amt);
     }
 

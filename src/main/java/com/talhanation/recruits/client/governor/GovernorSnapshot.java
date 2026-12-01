@@ -81,6 +81,7 @@ public class GovernorSnapshot {
     /** Inhabitants the next noble needs, -1 if no more nobles come. */
     public int nextNobleAt = -1;
     public int questMode;
+    public boolean autoPosts = true;
     public boolean repActive;
     public int reputation;
     public int repTier;
@@ -171,6 +172,7 @@ public class GovernorSnapshot {
         s.nobles = tag.getInt("nobles");
         s.nextNobleAt = tag.contains("nextNobleAt") ? tag.getInt("nextNobleAt") : -1;
         s.questMode = tag.getInt("questMode");
+        s.autoPosts = !tag.contains("autoPosts") || tag.getBoolean("autoPosts");
         s.repActive = tag.getBoolean("repActive");
         s.reputation = tag.getInt("reputation");
         s.repTier = tag.getInt("repTier");

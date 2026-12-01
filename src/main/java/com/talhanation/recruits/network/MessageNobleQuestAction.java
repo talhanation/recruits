@@ -12,7 +12,7 @@ import net.minecraftforge.network.NetworkEvent;
 import java.util.UUID;
 
 /**
- * Aufträge: annehmen, abgeben, abbrechen. Danach bekommt der Client die aktuelle Info zurück.
+ * Missionen: annehmen, abgeben, abbrechen (jeweils eine bestimmte). Danach bekommt der Client die aktuelle Info zurück.
  */
 public class MessageNobleQuestAction implements Message<MessageNobleQuestAction> {
 
@@ -39,12 +39,14 @@ public class MessageNobleQuestAction implements Message<MessageNobleQuestAction>
         return new MessageNobleQuestAction(nobleUUID, Action.ACCEPT, offerId);
     }
 
-    public static MessageNobleQuestAction turnIn(UUID nobleUUID) {
-        return new MessageNobleQuestAction(nobleUUID, Action.TURN_IN, new UUID(0L, 0L));
+    /** Gibt die Mission {@code questId} bei diesem Noble ab. */
+    public static MessageNobleQuestAction turnIn(UUID nobleUUID, UUID questId) {
+        return new MessageNobleQuestAction(nobleUUID, Action.TURN_IN, questId);
     }
 
-    public static MessageNobleQuestAction abandon(UUID nobleUUID) {
-        return new MessageNobleQuestAction(nobleUUID, Action.ABANDON, new UUID(0L, 0L));
+    /** Bricht die Mission {@code questId} ab. */
+    public static MessageNobleQuestAction abandon(UUID nobleUUID, UUID questId) {
+        return new MessageNobleQuestAction(nobleUUID, Action.ABANDON, questId);
     }
 
     @Override
@@ -62,8 +64,8 @@ public class MessageNobleQuestAction implements Message<MessageNobleQuestAction>
 
         switch (action) {
             case ACCEPT -> VillageEvents.villageManager.acceptQuest(player, noble, offerId);
-            case TURN_IN -> VillageEvents.villageManager.turnInQuest(player, noble);
-            case ABANDON -> VillageEvents.villageManager.abandonQuest(player);
+            case TURN_IN -> VillageEvents.villageManager.turnInQuest(player, noble, offerId);
+            case ABANDON -> VillageEvents.villageManager.abandonQuest(player, offerId);
         }
 
         VillageEvents.villageManager.sendInfo(player, noble, false);

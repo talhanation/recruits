@@ -126,8 +126,8 @@ public class RecruitsClientConfig {
         WorldMapPlayerIconStyle = BUILDER.comment("""
                         ----WorldMapPlayerIconStyle----
                         Player icon style on the world map.
-                        default: OVERHAULED""")
-                .defineEnum("WorldMapPlayerIconStyle", MapPlayerIconStyle.OVERHAULED);
+                        default: VANILLA""")
+                .defineEnum("WorldMapPlayerIconStyle", MapPlayerIconStyle.VANILLA);
 
         BUILDER.pop();
         CLIENT = BUILDER.build();

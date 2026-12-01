@@ -28,7 +28,8 @@ public class UseShield extends Goal {
             boolean forced = recruit.getShouldBlock();
             boolean normal = canRaiseShield() && !recruit.isFollowing() && recruit.canBlock() && !recruit.getShouldMovePos();
 
-            return (forced || normal) && hasShieldInHand() && !this.entity.swinging;
+            // too far from his group or his owner: shield down, back at a run
+            return (forced || normal) && !recruit.isStraggling() && hasShieldInHand() && !this.entity.swinging;
         }
         else return canRaiseShield() && hasShieldInHand() && !this.entity.swinging;
     }

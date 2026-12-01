@@ -1,8 +1,13 @@
 package com.talhanation.recruits.entities;
 
+import com.talhanation.recruits.ClaimEvents;
 import com.talhanation.recruits.compat.smallships.SmallShipsBridge;
+import com.talhanation.recruits.governor.ClaimHarbour;
+import com.talhanation.recruits.governor.GovernorManager;
+import com.talhanation.recruits.world.RecruitsClaim;
 import com.talhanation.recruits.entities.ai.UseShield;
 import com.talhanation.recruits.entities.ai.controller.PatrolLeaderAttackController;
+import com.talhanation.recruits.entities.ai.controller.ship.CaptainMission;
 import com.talhanation.recruits.entities.ai.controller.ship.CaptainShipController;
 import com.talhanation.recruits.entities.ai.controller.ship.ShipPathfinder;
 import com.talhanation.recruits.entities.ai.controller.ship.ShipProfile;
@@ -16,6 +21,10 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.scores.Team;
 import net.minecraft.world.Container;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.damagesource.DamageSource;
@@ -37,21 +46,54 @@ import org.jetbrains.annotations.NotNull;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.function.Predicate;
 
 public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFire, IHasTargetPriority {
     /** everything he decides and does with a ship: helm, fight, retreat, harbour, the trail home - see CaptainShipController */
     public final CaptainShipController shipController;
+    /** defend or blockade a claim from the water - see CaptainMission */
+    public final CaptainMission mission;
     private static final EntityDataAccessor<Optional<BlockPos>> SAIL_POS = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.OPTIONAL_BLOCK_POS);
     private static final EntityDataAccessor<Optional<BlockPos>> STRATEGIC_FIRE_POS = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.OPTIONAL_BLOCK_POS);
     private static final EntityDataAccessor<Boolean> SHOULD_STRATEGIC_FIRE = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Optional<BlockPos>> HARBOUR_POS = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.OPTIONAL_BLOCK_POS);
     private static final EntityDataAccessor<Integer> TARGET_PRIORITY = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.INT);
+    /** his home harbour is a claim of his faction - HARBOUR_POS is the spot on the water that belongs to it, see ClaimHarbour */
+    private static final EntityDataAccessor<Optional<UUID>> HOME_CLAIM = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.OPTIONAL_UUID);
+    /** his mission at a claim, for the screen - see CaptainMission: type, claim, risk, hand over his soldiers */
+    private static final EntityDataAccessor<Integer> MISSION_TYPE = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Optional<UUID>> MISSION_CLAIM = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.OPTIONAL_UUID);
+    private static final EntityDataAccessor<Integer> MISSION_RISK = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Boolean> MISSION_HANDOVER = SynchedEntityData.defineId(CaptainEntity.class, EntityDataSerializers.BOOLEAN);
+    /** ticks between the checks of the home harbour: still ours, the spot still right */
+    private static final int HOME_CHECK_INTERVAL = 100;
+    /** ticks between two searches of the water around a claim - they look at many columns */
+    private static final int HARBOUR_SCAN_INTERVAL = 600;
+    /** without a home harbour the nearest claims of his faction are tried, this many at once */
+    private static final int AUTO_CANDIDATES = 4;
+    /** ticks between two looks into the hold for arrows of the archers aboard */
+    private static final int ARROW_INTERVAL = 40;
+    /** the harbour spot is a harbour post of the governor: without the post it is looked for anew */
+    private boolean harbourFromPost;
+    /** K12: his ship went down - once he is off it, he goes home to the claim */
+    private boolean shipLost;
+    /** K12: where he marches with his soldiers after the loss - on foot, out of the world too (simulated travel) */
+    @Nullable private BlockPos marchHome;
+    /** blocks from the march target that count as home */
+    private static final double MARCH_HOME_REACH = 16.0D;
+    /** the rules of the sea route planner: raised when they change, so the routes found before are looked for again */
+    private static final int SEA_RULES = 2;
+    /** the signature of the way of a journey by ship - not one of the patrol route, see giveJourneyItsWay */
+    private static final long JOURNEY_SEA = 0x4A4F55524E4559L;
+    private int nextHarbourScan;
 
     /** Ships with a captain at the helm, for their hits (RecruitEvents#onVanillaGameEvent). Server thread only. */
     private static final Map<Entity, CaptainEntity> HELMS = new WeakHashMap<>();
@@ -82,6 +124,7 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
             }
         };
         this.shipController = new CaptainShipController(this);
+        this.mission = new CaptainMission(this);
     }
     protected void defineSynchedData() {
         super.defineSynchedData();
@@ -90,6 +133,11 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
         this.entityData.define(SHOULD_STRATEGIC_FIRE, false);
         this.entityData.define(HARBOUR_POS, Optional.empty());
         this.entityData.define(TARGET_PRIORITY, TargetPriority.AUTO.getIndex());
+        this.entityData.define(HOME_CLAIM, Optional.empty());
+        this.entityData.define(MISSION_TYPE, 0);
+        this.entityData.define(MISSION_CLAIM, Optional.empty());
+        this.entityData.define(MISSION_RISK, 1);
+        this.entityData.define(MISSION_HANDOVER, false);
     }
     @Override
     protected void registerGoals() {
@@ -111,6 +159,16 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
 
         this.shipController.tick();
         this.updateHelm(this.isSteeringShip() ? this.getVehicle() : null);
+        int phase = this.tickCount + this.getId();
+        if (phase % HOME_CHECK_INTERVAL == 0) this.checkHomeHarbour();
+        if (phase % ARROW_INTERVAL == 0) this.shareArrowsFromHold();
+        if (this.shipController.takeSunk()) this.shipLost = true;
+        if (this.shipLost && phase % 20 == 0) this.goHomeAfterLoss();
+        if (phase % 20 == 0) this.mission.tick();
+        if (phase % 20 == 1) this.giveJourneyItsWay(); // after syncTravelPlan
+        if (this.marchHome != null && phase % 20 == 0 && this.distanceToSqr(Vec3.atBottomCenterOf(this.marchHome)) <= MARCH_HOME_REACH * MARCH_HOME_REACH) {
+            this.marchHome = null; // home: the simulated journey ends, see missionTravelTarget
+        }
     }
 
     @Override
@@ -213,7 +271,8 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
     /** What the sea route was found for: the way points, round in a circle or not, the kind of ship. */
     private long seaSignature() {
         Entity ship = this.getVehicle();
-        long hash = 31L * WAYPOINTS.hashCode() + (this.getCycle() ? 1 : 0);
+        // SEA_RULES: a route found by older rules of the planner is looked for again
+        long hash = 31L * (31L * WAYPOINTS.hashCode() + (this.getCycle() ? 1 : 0)) + SEA_RULES;
         return 31L * hash + (ship == null ? 0 : EntityType.getKey(ship.getType()).hashCode());
     }
 
@@ -238,24 +297,15 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
     public void onSeaRoute(SeaRoute route) {
         if (route.signature != this.seaSignature()) return; // the route was changed meanwhile
         this.seaRoute = route;
-        // way points no water leads to: told once, so the route can be put right
-        StringBuilder missing = new StringBuilder();
-        for (int leg = 0; leg < route.legs(); leg++) {
-            if (!route.isPartial(leg)) continue;
-            if (missing.length() > 0) missing.append(", ");
-            missing.append((leg + 1) % WAYPOINTS.size() + 1);
-        }
-        Player owner = this.getOwner();
-        if (missing.length() > 0 && owner != null) {
-            owner.sendSystemMessage(Component.translatable("chat.recruits.text.captain_no_sea_route", this.getName().getString(), missing.toString()));
-        }
+        this.reportBlockedLegs(route, "chat.recruits.text.captain_no_sea_route", "%s: No way over water leads to way point %s.");
     }
 
     /** Back in the world: a sea route that was found while he was away came with the travel plan. */
     @Override
     protected void onTravelResumed() {
+        this.shipController.onTravelResumed();
         TravelPlan plan = this.getTravelPlan();
-        if (plan != null && plan.sea != null) this.seaRoute = plan.sea;
+        if (plan != null && plan.route && plan.sea != null) this.seaRoute = plan.sea; // a journey's way is not the route's
         super.onTravelResumed();
     }
 
@@ -295,6 +345,10 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
             this.shipController.save(nbt);
         }
         nbt.putInt("TargetPriority", this.getTargetPriority());
+        UUID homeClaim = this.getHomeClaimId();
+        if (homeClaim != null) nbt.putUUID("HomeClaim", homeClaim);
+        if (this.marchHome != null) nbt.putLong("MarchHome", this.marchHome.asLong());
+        this.mission.save(nbt);
         if (this.seaRoute != null) nbt.put("SeaRoute", this.seaRoute.save());
     }
 
@@ -326,6 +380,9 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
             this.shipController.load(nbt, harbour);
         }
         if (nbt.contains("TargetPriority")) this.setTargetPriority(TargetPriority.fromIndex(nbt.getInt("TargetPriority")));
+        if (nbt.hasUUID("HomeClaim")) this.entityData.set(HOME_CLAIM, Optional.of(nbt.getUUID("HomeClaim")));
+        if (nbt.contains("MarchHome")) this.marchHome = BlockPos.of(nbt.getLong("MarchHome"));
+        this.mission.load(nbt);
     }
 
     //ATTRIBUTES
@@ -423,6 +480,327 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
         this.shipController.resetTrail(pos);
     }
 
+    ///////////////////////////////////HOME HARBOUR/////////////////////////////////////////
+    // His home harbour is a claim of his faction: the harbour routine takes the ship there, the upkeep of the claim
+    // feeds the crew and pays for the repair at its dockyard. The spot on the water is a harbour post of its
+    // governor, or the best one found (ClaimHarbour), always in the claim. A claim that is no longer ours is no home
+    // harbour any more; without one he takes the nearest claim of his faction with water in it. None: no home harbour.
+
+    ///////////////////////////////////MISSION/////////////////////////////////////////
+
+    /** Set by CaptainMission: what the screen shows. */
+    public void syncMission(int type, @Nullable UUID claim, int risk, boolean handOver) {
+        this.entityData.set(MISSION_TYPE, type);
+        this.entityData.set(MISSION_CLAIM, Optional.ofNullable(claim));
+        this.entityData.set(MISSION_RISK, risk);
+        this.entityData.set(MISSION_HANDOVER, handOver);
+    }
+
+    /** 0 none, 1 defend, 2 siege - see CaptainMission.Type. Also on the client. */
+    public int getMissionType() {
+        return this.entityData.get(MISSION_TYPE);
+    }
+
+    @Nullable
+    public UUID getMissionClaimId() {
+        return this.entityData.get(MISSION_CLAIM).orElse(null);
+    }
+
+    public int getMissionRisk() {
+        return this.entityData.get(MISSION_RISK);
+    }
+
+    /** Shown at once on the client; the server sets it as well. */
+    public void setMissionRiskClient(int risk) {
+        this.entityData.set(MISSION_RISK, risk);
+    }
+
+    public boolean getMissionHandOver() {
+        return this.entityData.get(MISSION_HANDOVER);
+    }
+
+    public void setMissionHandOverClient(boolean handOver) {
+        this.entityData.set(MISSION_HANDOVER, handOver);
+    }
+
+    /** The claim that is his home harbour, null if none. Also on the client, for the screen. */
+    @Nullable
+    public UUID getHomeClaimId() {
+        return this.entityData.get(HOME_CLAIM).orElse(null);
+    }
+
+    @Nullable
+    private RecruitsClaim homeClaim() {
+        UUID id = this.getHomeClaimId();
+        if (id == null || ClaimEvents.recruitsClaimManager == null) return null;
+        return ClaimEvents.recruitsClaimManager.getClaim(id);
+    }
+
+    /** A claim of his own faction - only that can be his home harbour. */
+    private boolean isOwnClaim(@Nullable RecruitsClaim claim) {
+        Team team = this.getTeam();
+        return claim != null && !claim.isRemoved && claim.getOwnerFaction() != null && team != null
+                && team.getName().equals(claim.getOwnerFactionStringID());
+    }
+
+    /** On the way to the harbour, in it, or retreating there: the harbour is not moved under her. */
+    private boolean harbourBusy() {
+        return this.shipController.isHarbourRunning() || this.shipController.isHomeward() || this.shipController.isRetreating();
+    }
+
+    /** The player chose a claim as his home harbour (captain screen). */
+    public void chooseHomeClaim(UUID id, @Nullable Player player) {
+        if (!(this.level() instanceof ServerLevel level) || ClaimEvents.recruitsClaimManager == null) return;
+        RecruitsClaim claim = ClaimEvents.recruitsClaimManager.getClaim(id);
+        if (!this.isOwnClaim(claim)) {
+            this.tellHarbour(player, "chat.recruits.text.captain_home_not_own",
+                    "%s: Only a claim of our own faction can be our home harbour.", this.getName().getString());
+            return;
+        }
+        BlockPos post = ClaimHarbour.postSpot(level, claim, null);
+        BlockPos spot = post != null ? post : ClaimHarbour.scan(level, claim);
+        if (spot == null && ClaimHarbour.isLoaded(level, claim)) {
+            this.tellHarbour(player, "chat.recruits.text.captain_home_no_water",
+                    "%s: %s has no water a ship can lie in, it cannot be our home harbour.",
+                    this.getName().getString(), claim.getName());
+            return;
+        }
+        this.harbourFromPost = post != null;
+        this.nextHarbourScan = 0;
+        this.setHomeClaim(claim, spot);
+        if (spot != null) {
+            this.tellHarbour(player, "chat.recruits.text.captain_home_set", "%s: %s is our home harbour now.",
+                    this.getName().getString(), claim.getName());
+        } else {
+            this.tellHarbour(player, "chat.recruits.text.captain_home_pending",
+                    "%s: %s is our home harbour now. The spot on the water is chosen once the claim is loaded.",
+                    this.getName().getString(), claim.getName());
+        }
+    }
+
+    /** The claim and the spot of his home harbour; the upkeep of the claim becomes his. */
+    private void setHomeClaim(@Nullable RecruitsClaim claim, @Nullable BlockPos spot) {
+        this.entityData.set(HOME_CLAIM, Optional.ofNullable(claim == null ? null : claim.getUUID()));
+        this.placeHarbour(claim, spot);
+    }
+
+    /** A new spot for the harbour - the way home is recorded anew from it - and the upkeep of the claim near it. */
+    private void placeHarbour(@Nullable RecruitsClaim claim, @Nullable BlockPos spot) {
+        if (Objects.equals(spot, this.getHarbourPos())) return;
+        this.setHarbourPos(spot);
+        if (claim != null && spot != null && this.level() instanceof ServerLevel level) {
+            ClaimHarbour.applyUpkeep(level, this, claim, spot);
+        }
+    }
+
+    /** Every few seconds: the claim still ours, the spot still right; without a home harbour he looks for one. */
+    private void checkHomeHarbour() {
+        if (!(this.level() instanceof ServerLevel level) || ClaimEvents.recruitsClaimManager == null) return;
+        if (this.harbourBusy()) return;
+        UUID id = this.getHomeClaimId();
+        RecruitsClaim claim = this.homeClaim();
+        if (id != null && !this.isOwnClaim(claim)) {
+            this.setHomeClaim(null, null);
+            this.tellHarbour(null, "chat.recruits.text.captain_home_lost",
+                    "%s: %s no longer belongs to our faction, it is not our home harbour any more.",
+                    this.getName().getString(), claim != null ? claim.getName() : "?");
+            this.nextHarbourScan = 0;
+            claim = null;
+        }
+        if (claim == null) {
+            if (this.tickCount < this.nextHarbourScan) return;
+            this.nextHarbourScan = this.tickCount + HARBOUR_SCAN_INTERVAL;
+            this.autoAssignHomeClaim(level);
+            return;
+        }
+
+        BlockPos current = this.getHarbourPos();
+        BlockPos post = ClaimHarbour.postSpot(level, claim, current);
+        if (post != null) {
+            // a harbour post of the governor comes first
+            this.harbourFromPost = true;
+            this.placeHarbour(claim, post);
+            return;
+        }
+        boolean valid = current != null && !this.harbourFromPost && GovernorManager.isInClaim(claim, current)
+                && (!level.hasChunkAt(current) || ClaimHarbour.surfaceWater(level, current.getX(), current.getZ()) != null);
+        if (valid || this.tickCount < this.nextHarbourScan) return;
+        this.nextHarbourScan = this.tickCount + HARBOUR_SCAN_INTERVAL;
+        BlockPos spot = ClaimHarbour.scan(level, claim);
+        if (spot != null) {
+            this.harbourFromPost = false;
+            this.placeHarbour(claim, spot);
+        } else if (ClaimHarbour.isLoaded(level, claim)) {
+            this.setHomeClaim(null, null);
+            this.tellHarbour(null, "chat.recruits.text.captain_home_no_water",
+                    "%s: %s has no water a ship can lie in, it cannot be our home harbour.",
+                    this.getName().getString(), claim.getName());
+        }
+        // not loaded: looked for again later
+    }
+
+    /**
+     * Without a home harbour: the nearest claim of his faction with water in it - a harbour post of its
+     * governor or the best spot found. None: no home harbour.
+     */
+    private void autoAssignHomeClaim(ServerLevel level) {
+        Vec3 from = this.position();
+        List<RecruitsClaim> own = new ArrayList<>();
+        if (this.getTeam() != null) {
+            for (RecruitsClaim claim : ClaimEvents.recruitsClaimManager.getAllClaims()) {
+                if (this.isOwnClaim(claim)) own.add(claim);
+            }
+        }
+        own.sort(Comparator.comparingDouble(claim -> claimDistanceSqr(claim, from)));
+        for (int i = 0; i < Math.min(AUTO_CANDIDATES, own.size()); i++) {
+            RecruitsClaim claim = own.get(i);
+            BlockPos post = ClaimHarbour.postSpot(level, claim, null);
+            BlockPos spot = post != null ? post : ClaimHarbour.scan(level, claim);
+            if (spot == null) continue;
+            this.harbourFromPost = post != null;
+            this.setHomeClaim(claim, spot);
+            this.tellHarbour(null, "chat.recruits.text.captain_home_auto", "%s: %s is our home harbour now, it is the nearest claim of our faction with water.",
+                    this.getName().getString(), claim.getName());
+            return;
+        }
+    }
+
+    private static double claimDistanceSqr(RecruitsClaim claim, Vec3 from) {
+        ChunkPos center = claim.getCenter();
+        if (center == null && !claim.getClaimedChunks().isEmpty()) center = claim.getClaimedChunks().get(0);
+        if (center == null) return Double.MAX_VALUE;
+        double dx = center.getMiddleBlockX() - from.x;
+        double dz = center.getMiddleBlockZ() - from.z;
+        return dx * dx + dz * dz;
+    }
+
+    /** To the player who gave the order, else to his owner. */
+    private void tellHarbour(@Nullable Player player, String key, String fallback, Object... args) {
+        Player to = player != null ? player : this.getOwner();
+        if (to != null) to.sendSystemMessage(Component.translatableWithFallback(key, fallback, args));
+    }
+
+    /** After the harbour routine: what could not be done, and why. */
+    private void reportHarbourShortage() {
+        Entity ship = this.getVehicle();
+        if (!SmallShipsBridge.isShip(ship) || !(this.level() instanceof ServerLevel level)) return;
+        CompoundTag condition = SmallShipsBridge.getCondition(ship);
+        String name = this.getName().getString();
+        if (condition.getFloat("Damage") > condition.getFloat("HandRepairFloor") + 0.5F) {
+            RecruitsClaim claim = this.homeClaim();
+            BlockPos harbour = this.getHarbourPos();
+            if (claim == null || harbour == null) {
+                this.tellHarbour(null, "chat.recruits.text.captain_repair_no_home",
+                        "%s: The hull needs a dockyard, but we have no home harbour.", name);
+            } else if (ClaimHarbour.dockyardNear(level, harbour) == null) {
+                this.tellHarbour(null, "chat.recruits.text.captain_repair_no_dockyard",
+                        "%s: The hull needs a dockyard, there is none at our harbour in %s.", name, claim.getName());
+            } else {
+                this.tellHarbour(null, "chat.recruits.text.captain_repair_no_material",
+                        "%s: The dockyard could not mend the hull, planks or iron are missing in the upkeep.", name);
+            }
+        } else if (condition.getInt("SailCondition") > 0) {
+            this.tellHarbour(null, "chat.recruits.text.captain_repair_no_canvas",
+                    "%s: Wool or string for the sails is missing in the upkeep.", name);
+        }
+        ShipProfile profile = this.shipController.getProfile();
+        if (profile != null && profile.guns() > 0 && condition.getInt("CannonBalls") < 32) {
+            this.tellHarbour(null, "chat.recruits.text.captain_no_cannon_balls",
+                    "%s: There are not enough cannon balls in the upkeep.", name);
+        }
+    }
+
+    /**
+     * K12: his ship is lost - once he is off the wreck, he and his soldiers march to the upkeep of his home claim
+     * and stay there. Without a home harbour they stay where they are.
+     */
+    private void goHomeAfterLoss() {
+        Entity vehicle = this.getVehicle();
+        if (SmallShipsBridge.isShip(vehicle) && !SmallShipsBridge.getCondition(vehicle).getBoolean("Sunken")) return; // still going down
+        if (vehicle != null) this.stopRiding();
+        this.shipLost = false;
+        String name = this.getName().getString();
+        RecruitsClaim claim = this.homeClaim();
+        BlockPos harbour = this.getHarbourPos();
+        if (claim == null || harbour == null || !(this.level() instanceof ServerLevel level)) {
+            this.tellHarbour(null, "chat.recruits.text.captain_lost_no_home", "%s: Our ship is lost, and we have no home harbour to go back to.", name);
+            return;
+        }
+        ClaimHarbour.applyUpkeep(level, this, claim, harbour);
+        if (this.getUpkeepPos() == null && this.getUpkeepUUID() == null) {
+            this.tellHarbour(null, "chat.recruits.text.captain_lost_no_upkeep", "%s: Our ship is lost. %s has no upkeep we could go to.", name, claim.getName());
+            return;
+        }
+        State state = this.getLeaderState();
+        if (state != State.IDLE && state != State.STOPPED) this.setPatrolState(State.IDLE);
+        // the march home: in sight the upkeep goal walks, out of sight the simulated journey carries them
+        this.marchHome = this.marchTarget(level, claim);
+        this.handleResupply();
+        this.tellHarbour(null, "chat.recruits.text.captain_lost_home", "%s: Our ship is lost - we march back to %s.", name, claim.getName());
+    }
+
+    /** Where the march home ends: the upkeep chest, the storage of Workers, else the middle of the claim. */
+    private BlockPos marchTarget(ServerLevel level, RecruitsClaim claim) {
+        if (this.getUpkeepPos() != null) return this.getUpkeepPos();
+        UUID store = this.getUpkeepUUID();
+        Entity entity = store == null ? null : level.getEntity(store);
+        if (entity != null) return entity.blockPosition();
+        ChunkPos center = claim.getCenter() != null ? claim.getCenter() : claim.getClaimedChunks().get(0);
+        int x = center.getMiddleBlockX(), z = center.getMiddleBlockZ();
+        return new BlockPos(x, level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+    }
+
+    /**
+     * Journeys that go on out of the world like a commander's mission: the march home after the loss of the ship
+     * (K12), "To Harbour" (and a retreat home), the way to the claim of a mission. By ship along a way over water,
+     * see giveJourneyItsWay.
+     */
+    @Override
+    @Nullable
+    protected BlockPos missionTravelTarget() {
+        if (this.marchHome != null) return this.marchHome;
+        if (!this.isSteeringShip()) return null;
+        if (this.shipController.isHomeward()) return this.getHarbourPos();
+        return this.mission.travelTarget();
+    }
+
+    /** A journey by ship goes along its way over water out of the world - the trail home, the way to the claim. */
+    private void giveJourneyItsWay() {
+        TravelPlan plan = this.getTravelPlan();
+        if (plan == null || plan.route || !plan.water || plan.points.size() != 1 || !this.isSteeringShip()) return;
+        int[] way = this.shipController.isHomeward() ? this.shipController.wayHome(this.getX(), this.getZ())
+                : this.mission.wayLeft(this.getX(), this.getZ());
+        if (way == null || way.length < 4) return;
+        plan.sea = new SeaRoute(JOURNEY_SEA, new int[][]{way}, new boolean[]{false}, new boolean[]{false});
+    }
+
+    /** No way over land leads home: they stay where they are. */
+    @Override
+    protected void onJourneyBlocked(boolean ungenerated) {
+        super.onJourneyBlocked(ungenerated);
+        this.marchHome = null;
+    }
+
+    /** The archers aboard take arrows from the hold when theirs run low. */
+    private void shareArrowsFromHold() {
+        Entity ship = this.getVehicle();
+        if (!this.isSteeringShip() || !(ship instanceof Container hold) || this.army == null) return;
+        double reachSqr = Math.pow(ship.getBbWidth() + 4.0D, 2);
+        for (AbstractRecruitEntity recruit : this.army.getAllRecruitUnits()) {
+            if (!(recruit instanceof IRangedRecruit) || !recruit.isAlive() || !recruit.canTakeArrows()) continue;
+            if (recruit.getVehicle() != ship && recruit.distanceToSqr(ship) > reachSqr) continue;
+            for (int i = 0; i < hold.getContainerSize() && recruit.canTakeArrows(); i++) {
+                ItemStack stack = hold.getItem(i);
+                if (stack.isEmpty() || !stack.is(ItemTags.ARROWS)) continue;
+                ItemStack rest = recruit.getInventory().addItem(stack.copy());
+                int moved = stack.getCount() - rest.getCount();
+                if (moved <= 0) break;
+                stack.shrink(moved);
+                hold.setChanged();
+            }
+        }
+    }
+
     @Override
     public int getTargetPriority() {
         return this.entityData.get(TARGET_PRIORITY);
@@ -437,6 +815,11 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
     public void setFollowState(int state){
         // any movement order ends a return to the harbour - null while the Mob constructor runs
         if (this.shipController != null) this.shipController.cancelHomeward();
+        this.marchHome = null; // and the march home after a lost ship
+        // a movement order ends a mission - not the mission's own, nor one the ship controller gives itself
+        if (this.mission != null && this.mission.isActive() && !this.mission.isInternal() && !this.shipController.isInternalOrder()) {
+            this.mission.stop();
+        }
         super.setFollowState(state);
 
         this.calculateSailPos(state);
@@ -502,6 +885,7 @@ public class CaptainEntity extends AbstractLeaderEntity implements IStrategicFir
     @Override
     public void handleUpkeepState() {
         if (this.shipController.takeHarbourDone()) {
+            this.reportHarbourShortage();
             this.waitForRecruitsUpkeepTime = this.getAgainResupplyTime();
             this.setPatrolState(State.PATROLLING);
             return;

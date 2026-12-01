@@ -20,13 +20,16 @@ public final class SeaRoute {
     public final long signature;
     /** Per leg the corners of the way: x, z, x, z, ... from way point i towards the next one. */
     private final int[][] legs;
-    /** Per leg: the way ends short of the next way point - no water leads there. */
+    /** Per leg: the way ends short of the next way point - no water (no land) leads there. */
     private final boolean[] partial;
+    /** Per partial leg: what is missing is not water or land but the world itself - it was never generated there. */
+    private final boolean[] ungenerated;
 
-    public SeaRoute(long signature, int[][] legs, boolean[] partial) {
+    public SeaRoute(long signature, int[][] legs, boolean[] partial, boolean[] ungenerated) {
         this.signature = signature;
         this.legs = legs;
         this.partial = partial;
+        this.ungenerated = ungenerated;
     }
 
     public int legs() {
@@ -43,6 +46,11 @@ public final class SeaRoute {
         return leg >= 0 && leg < partial.length && partial[leg];
     }
 
+    /** @return true if this leg ends short because the world is not generated up to its way point */
+    public boolean isUngenerated(int leg) {
+        return this.isPartial(leg) && leg < ungenerated.length && ungenerated[leg];
+    }
+
     public CompoundTag save() {
         CompoundTag tag = new CompoundTag();
         tag.putLong("Signature", signature);
@@ -50,7 +58,7 @@ public final class SeaRoute {
         byte[] flags = new byte[legs.length];
         for (int i = 0; i < legs.length; i++) {
             list.add(new IntArrayTag(legs[i]));
-            flags[i] = (byte) (partial[i] ? 1 : 0);
+            flags[i] = (byte) (!partial[i] ? 0 : ungenerated[i] ? 2 : 1);
         }
         tag.put("Legs", list);
         tag.put("Partial", new ByteArrayTag(flags));
@@ -62,11 +70,13 @@ public final class SeaRoute {
         byte[] flags = tag.getByteArray("Partial");
         int[][] legs = new int[list.size()][];
         boolean[] partial = new boolean[list.size()];
+        boolean[] ungenerated = new boolean[list.size()];
         for (int i = 0; i < legs.length; i++) {
             int[] way = list.getIntArray(i);
             legs[i] = way.length % 2 == 0 ? way : NONE;
             partial[i] = i < flags.length && flags[i] != 0;
+            ungenerated[i] = i < flags.length && flags[i] == 2;
         }
-        return new SeaRoute(tag.getLong("Signature"), legs, partial);
+        return new SeaRoute(tag.getLong("Signature"), legs, partial, ungenerated);
     }
 }

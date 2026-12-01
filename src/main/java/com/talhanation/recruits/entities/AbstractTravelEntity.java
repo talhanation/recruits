@@ -31,15 +31,9 @@ import java.util.List;
 public abstract class AbstractTravelEntity extends BowmanEntity {
     /** How far ahead the next stretch is set. Short enough for the pathfinder, long enough to keep walking. */
     private static final double STRETCH = 32.0D;
-    /** Seconds of real walking before the measured speed counts. */
-    private static final int MEASURE_SECONDS = 10;
 
     @Nullable
     private TravelPlan travelPlan;
-    @Nullable
-    private Vec3 lastTravelPos;
-    private double travelMoved;
-    private int travelMovedSeconds;
     /** Closest he came to the current destination, and for how many seconds he has not come closer. */
     private double travelBestDistance = Double.MAX_VALUE;
     private int travelNoProgressSeconds;
@@ -70,12 +64,18 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
         if (manager == null || plan == null || !this.isAlive() || !(this.level() instanceof ServerLevel level)) return;
 
         if (this.steersOwnTravel()) { // a patrol leader moves by his own rules, here he only reports
-            this.measureTravelSpeed(plan);
             manager.track(this, 0);
             return;
         }
 
-        Vec3 destination = plan.resolve(level.getServer(), level.dimension(), level.getServer().overworld().getGameTime());
+        long now = level.getServer().overworld().getGameTime();
+        Vec3 destination = plan.resolve(level.getServer(), level.dimension(), now);
+        // after a player or companion who walked far from where the way leads: the way from here to him
+        if (destination != null && SimulatedTravelManager.wayOutdated(plan, destination)
+                && now - plan.wayAskedAt >= SimulatedTravelManager.WAY_REPLAN_TICKS) {
+            plan.wayAskedAt = now;
+            SimulatedTravelManager.askJourneyWay(level, this.getUUID(), plan, this.blockPosition(), BlockPos.containing(destination));
+        }
         if (destination == null) {
             if (plan.isWaitingForTarget()) {
                 this.travelHalt();
@@ -104,29 +104,8 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
             this.travelNoProgressSeconds++;
         }
 
-        this.measureTravelSpeed(plan);
         this.travelMoveTowards(destination, distance);
         manager.track(this, this.travelNoProgressSeconds);
-    }
-
-    /** The speed of the group is what it really walks: mounts, patrol speed and slow companions are all in it. */
-    private void measureTravelSpeed(TravelPlan plan) {
-        Vec3 pos = this.position();
-        if (this.lastTravelPos != null) {
-            double dx = pos.x - this.lastTravelPos.x;
-            double dz = pos.z - this.lastTravelPos.z;
-            double moved = Math.sqrt(dx * dx + dz * dz);
-            if (moved >= 0.5D && moved < 30.0D) { // less is standing, more is a teleport
-                this.travelMoved += moved;
-                this.travelMovedSeconds++;
-                if (this.travelMovedSeconds >= MEASURE_SECONDS) plan.speed = this.travelMoved / this.travelMovedSeconds;
-                if (this.travelMovedSeconds >= 120) { // newer stretches count more
-                    this.travelMoved /= 2.0D;
-                    this.travelMovedSeconds /= 2;
-                }
-            }
-        }
-        this.lastTravelPos = pos;
     }
 
     ///////////////////////////////////TRAVEL/////////////////////////////////////////
@@ -135,6 +114,32 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
     public void startTravel(TravelPlan plan) {
         this.travelPlan = plan;
         this.resetTravelMeasure();
+        if (plan.route) return;
+        plan.mayTurnBack = this.mayTurnBack(plan);
+        // one journey on land: its way is found in the background, until then it goes in a straight line
+        if (!plan.water && plan.waySignature == 0L && this.level() instanceof ServerLevel level) {
+            Vec3 destination = plan.resolve(level.getServer(), level.dimension(), level.getServer().overworld().getGameTime());
+            if (destination != null) {
+                plan.wayAskedAt = level.getServer().overworld().getGameTime();
+                SimulatedTravelManager.askJourneyWay(level, this.getUUID(), plan, this.blockPosition(), BlockPos.containing(destination));
+            }
+        }
+    }
+
+    /**
+     * May this journey turn back when no way leads to its end (no land, the world not generated)? Otherwise the
+     * group waits at the end of the way until a player comes. Default no.
+     */
+    protected boolean mayTurnBack(TravelPlan plan) {
+        return false;
+    }
+
+    /**
+     * The way of the journey he is on was found, in the world: no way leads to its end and the journey may turn
+     * back ({@link #mayTurnBack}) - he gives up right now instead of walking to the end of the way first.
+     * @param ungenerated the world is not generated up to there (otherwise: no way over land)
+     */
+    protected void onJourneyBlocked(boolean ungenerated) {
     }
 
     /** Ends the journey where the entity stands, without arriving. */
@@ -148,6 +153,14 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
 
     /** The way over water along the route was found, see {@code SimulatedTravelManager#planSeaRoute}. */
     public void onSeaRoute(SeaRoute route) {
+    }
+
+    /** The way over land along the route or the journey was found, see {@code SimulatedTravelManager#planLandRoute}. */
+    public void onLandRoute(SeaRoute route) {
+        TravelPlan plan = this.travelPlan;
+        if (plan == null || plan.route || plan.waySignature != route.signature) return;
+        plan.setWay(route);
+        if (route.isPartial(0) && plan.mayTurnBack && !plan.turnedBack) this.onJourneyBlocked(route.isUngenerated(0));
     }
 
     /** Called by the {@link SimulatedTravelManager} when the group is back in the world: the journey goes on from here. */
@@ -167,9 +180,6 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
     }
 
     private void resetTravelMeasure() {
-        this.lastTravelPos = null;
-        this.travelMoved = 0.0D;
-        this.travelMovedSeconds = 0;
         this.travelBestDistance = Double.MAX_VALUE;
         this.travelNoProgressSeconds = 0;
     }
@@ -236,9 +246,23 @@ public abstract class AbstractTravelEntity extends BowmanEntity {
         return List.of();
     }
 
-    /** Blocks per second for a journey that goes out of the world before the real speed could be measured. */
-    public double getDefaultTravelSpeed() {
-        return this.getVehicle() != null ? RecruitsServerConfig.TravelSpeedMounted.get() : RecruitsServerConfig.TravelSpeedOnFoot.get();
+    /** Blocks per second of one who travels: on a mount (horse, camel, ship) or on foot - fixed values from the config. */
+    public static double travelSpeedOf(Entity root) {
+        // a siege weapon or a ground cannon with its engineer: the slowest of all
+        if (SiegeEngineerEntity.isEngine(root)) return RecruitsServerConfig.TravelSpeedSiegeEngine.get();
+        boolean mounted = root.getVehicle() != null || !root.getPassengers().isEmpty();
+        return mounted ? RecruitsServerConfig.TravelSpeedMounted.get() : RecruitsServerConfig.TravelSpeedOnFoot.get();
+    }
+
+    /**
+     * Blocks per second of the whole group out of the world: the pace of the slowest of them. One on foot and the
+     * group walks; only all mounted it rides.
+     * @param roots the leader's vehicle (or himself) and those of his company, see SimulatedTravelManager
+     */
+    public double getTravelSpeed(List<? extends Entity> roots) {
+        double slowest = travelSpeedOf(this.getRootVehicle());
+        for (Entity root : roots) slowest = Math.min(slowest, travelSpeedOf(root));
+        return slowest;
     }
 
     /**

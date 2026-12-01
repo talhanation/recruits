@@ -22,6 +22,8 @@ public class RestGoal extends Goal {
     private long lastCanUseCheck;
     public RestGoal(AbstractRecruitEntity recruit) {
         this.recruit = recruit;
+        // while he rests no other goal walks him around
+        this.setFlags(java.util.EnumSet.of(Flag.MOVE, Flag.LOOK, Flag.JUMP));
     }
 
     private boolean isHealth(){
@@ -130,8 +132,15 @@ public class RestGoal extends Goal {
         );
 
         if (bedPos.distToCenterSqr(recruit.position()) <= 35) {
-            this.recruit.startSleeping(bedPos);
-            this.recruit.setSleepingPos(bedPos);
+            // on the head part, so he lies along the bed; someone already lies there: the next bed
+            BlockPos head = AbstractRecruitEntity.bedHead(recruit.getCommandSenderWorld(), bedPos);
+            BlockState headState = recruit.getCommandSenderWorld().getBlockState(head);
+            if (headState.hasProperty(BlockStateProperties.OCCUPIED) && headState.getValue(BlockStateProperties.OCCUPIED)) {
+                this.sleepPos = null;
+                return;
+            }
+            this.recruit.startSleeping(head);
+            this.recruit.setSleepingPos(head);
             pathFinder.stop();
         }
     }

@@ -111,9 +111,19 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
         this.goalSelector.addGoal(2, new UseShield(this));
     }
 
+    /**
+     * The answer of the target player, carried back to the owner. Kept until the owner read it (see
+     * {@link #mobInteract}); saved, so it survives the simulated journey home and a restart.
+     */
+    private String reply = "";
+    /** Name of who wrote {@link #reply}. */
+    private String replyFrom = "";
+
     public void addAdditionalSaveData(CompoundTag nbt) {
         super.addAdditionalSaveData(nbt);
         nbt.putString("Message", this.getMessage());
+        nbt.putString("Reply", this.reply);
+        nbt.putString("ReplyFrom", this.replyFrom);
         nbt.putInt("TreatyDurationHours", this.getTreatyDurationHours());
         nbt.putBoolean("IsTreatyMessenger", this.isTreatyMessenger());
         nbt.putBoolean("targetPlayerOpened", targetPlayerOpened);
@@ -149,6 +159,8 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
         }
 
         this.setMessage(nbt.getString("Message"));
+        this.reply = nbt.getString("Reply");
+        this.replyFrom = nbt.getString("ReplyFrom");
         this.setTreatyDurationHours(nbt.getInt("TreatyDurationHours"));
         this.setIsTreatyMessenger(nbt.getBoolean("IsTreatyMessenger"));
         this.setOwnerName(nbt.getString("OwnerName"));
@@ -265,6 +277,14 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
     public InteractionResult mobInteract(@NotNull Player player, @NotNull InteractionHand hand) {
         //if(!player.isCrouching()){ //For debug
         MessengerState state = getMessengerState();
+        // back with an answer: the owner reads it first
+        if(state == MessengerState.IDLE && this.hasReply() && player.getUUID().equals(this.getOwnerUUID())){
+            if(player instanceof ServerPlayer serverPlayer && this.getTargetPlayerInfo() != null){
+                Main.SIMPLE_CHANNEL.send(PacketDistributor.PLAYER.with(() -> serverPlayer),
+                        new MessageToClientOpenMessengerAnswerScreen(MessengerEntity.this, this.reply, this.getTargetPlayerInfo(), this.replyFrom));
+            }
+            return InteractionResult.sidedSuccess(this.level().isClientSide());
+        }
         if(this.getTargetPlayer() != null
                 && this.getTargetPlayer().getUUID().equals(player.getUUID())
                 && !this.getTargetPlayer().getUUID().equals(getOwnerUUID())
@@ -278,6 +298,22 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
 
     public String getOwnerName() {
         return entityData.get(OWNER_NAME);
+    }
+
+    /** The target player answered, see {@link #reply}. Server side only. */
+    public boolean hasReply() {
+        return !this.reply.isEmpty();
+    }
+
+    public void setReply(String reply, String from) {
+        this.reply = reply == null ? "" : reply;
+        this.replyFrom = from == null ? "" : from;
+    }
+
+    /** The owner read the answer. */
+    public void clearReply() {
+        this.reply = "";
+        this.replyFrom = "";
     }
 
     public void setOwnerName(String name) {
@@ -359,6 +395,7 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
             this.setListen(false);
             this.setAggroState(3);//PASSIVE
             this.teleportWaitTimer = 40;
+            this.clearReply(); // a new errand: an old answer is not carried along
             this.setMessengerState(MessengerState.TELEPORT);
         }
     }
@@ -523,6 +560,12 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
                         this.setListen(true);
                         this.setMessengerState(MessengerState.IDLE);
 
+                        if(this.hasReply()){
+                            owner.sendSystemMessage(Component.translatableWithFallback("chat.recruits.text.messenger_reply_arrived",
+                                    "%s: I bring an answer from %s. Talk to me to read it.", this.getName().getString(), this.replyFrom));
+                            this.playHornSound();
+                        }
+
                         if(isTreatyMessenger() && treatyNotAccepted){
                             treatyNotAccepted = false;
                             owner.sendSystemMessage(MESSENGER_ARRIVED_TARGET_PLAYER_NOT_ACCEPTED());
@@ -569,6 +612,26 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
         this.setMessengerState(MessengerState.TELEPORT_BACK);
         if(this.getOwnerUUID() != null) this.startTravel(TravelPlan.toPlayer(this.getOwnerUUID(), this.getHomePos()));
         else this.startTravel(TravelPlan.toPoint(this.getHomePos()));
+    }
+
+    /** On his way out he turns back if no way leads to the target; on his way home he does not. */
+    @Override
+    protected boolean mayTurnBack(TravelPlan plan) {
+        return this.getMessengerState() == MessengerState.TELEPORT;
+    }
+
+    /** No way to the target (found while still in the world): he does not set off for nothing, he goes home. */
+    @Override
+    protected void onJourneyBlocked(boolean ungenerated) {
+        if(this.getMessengerState() != MessengerState.TELEPORT) return;
+        Player owner = this.getOwner();
+        if(owner != null) owner.sendSystemMessage(ungenerated
+                ? Component.translatableWithFallback("chat.recruits.text.messenger_world_not_generated",
+                    "%s: The world is not generated up to the target, I am coming back.", this.getName().getString())
+                : Component.translatableWithFallback("chat.recruits.text.messenger_no_land_way",
+                    "%s: No way over land leads to the target, I am coming back.", this.getName().getString()));
+        this.clearOrders();
+        this.startJourneyHome();
     }
 
     /** Sent out and not back yet. */
@@ -670,6 +733,8 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
     @Nullable
     public TravelPlan onTravelArrivedOutOfWorld(TravelPlan plan) {
         if(this.getMessengerState() != MessengerState.TELEPORT || this.orderCompanion == null) return null;
+        // turned back (no way to the companion): back where he was sent from, the orders are not delivered
+        if(plan.targetLost) return null;
 
         this.deliverOrders();
         this.teleportWaitTimer = 0;
@@ -806,12 +871,17 @@ public class MessengerEntity extends AbstractChunkLoaderEntity implements ICompa
 
     @Override
     public boolean hurt(@NotNull DamageSource dmg, float amt) {
+        if(this.isUntouchable()) return false;
+        return super.hurt(dmg, amt);
+    }
+
+    /**
+     * On his way with a message nothing hurts him, nor the mount he rides (see RecruitEvents#onLivingAttack). With
+     * orders for a companion he is not protected: sending him is a risk.
+     */
+    public boolean isUntouchable() {
         MessengerState state = getMessengerState();
-        // with orders for a companion he is not protected: sending him is a risk
-        if(state == null || state == MessengerState.IDLE || this.orderCompanion != null){
-            return super.hurt(dmg, amt);
-        }
-        else return false;
+        return state != null && state != MessengerState.IDLE && this.orderCompanion == null;
     }
 
     @Override

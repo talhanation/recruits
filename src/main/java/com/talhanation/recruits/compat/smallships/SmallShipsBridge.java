@@ -17,6 +17,9 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Method;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -238,6 +241,67 @@ public final class SmallShipsBridge {
         try { return (Entity) Handles.FIND_SHIP_AHEAD.invokeExact(ship, delta); }
         catch (Throwable t) { return fail("findShipAhead", t, null); }
     }
+
+    /* ---------------- wrecks: guns off the carriages ---------------- */
+    // Not in ShipBridge 2.0.2: the slot methods of Small Ships' Cannonable,
+    // found by name on the ship's class (like GroundCannon does it) - until a
+    // later ShipBridge offers them.
+
+    /** @return guns still on the carriages of this ship, 0 without Small Ships or if the methods are missing */
+    public static int countCannons(@Nullable Entity ship) {
+        Method[] slots = cannonSlots(ship);
+        if (slots == null) return 0;
+        try {
+            int total = (int) slots[0].invoke(ship), count = 0;
+            for (int slot = 0; slot < total; slot++) if ((boolean) slots[1].invoke(ship, slot)) count++;
+            return count;
+        } catch (Throwable t) {
+            return fail("countCannons", t, 0);
+        }
+    }
+
+    /** Takes one gun off its carriage - the item is the caller's business. @return false if there was none or it failed */
+    public static boolean removeCannon(@Nullable Entity ship) {
+        Method[] slots = cannonSlots(ship);
+        if (slots == null || ship.level().isClientSide()) return false;
+        try {
+            int total = (int) slots[0].invoke(ship);
+            for (int slot = total - 1; slot >= 0; slot--) {
+                if (!(boolean) slots[1].invoke(ship, slot)) continue;
+                slots[2].invoke(ship, slot, false);
+                return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            return fail("removeCannon", t, false);
+        }
+    }
+
+    /** @return one Small Ships cannon item, null without Small Ships */
+    @Nullable
+    public static ItemStack getCannonItem() {
+        if (!Main.isSmallShipsLoaded) return null;
+        Item item = ForgeRegistries.ITEMS.getValue(new ResourceLocation("smallships", "cannon"));
+        return item == null || item == Items.AIR ? null : item.getDefaultInstance();
+    }
+
+    /** {getTotalCannonSlots, isCannonInSlot, setCannonInSlot} of the ship's class, cached; null if it has none */
+    @Nullable
+    private static Method[] cannonSlots(@Nullable Entity ship) {
+        if (!isShip(ship)) return null;
+        Method[] found = CANNON_SLOTS.computeIfAbsent(ship.getClass(), type -> {
+            try {
+                return new Method[]{type.getMethod("getTotalCannonSlots"), type.getMethod("isCannonInSlot", int.class),
+                        type.getMethod("setCannonInSlot", int.class, boolean.class)};
+            } catch (Throwable t) {
+                return NO_METHODS; // a ship without guns
+            }
+        });
+        return found == NO_METHODS ? null : found;
+    }
+
+    private static final Method[] NO_METHODS = new Method[0];
+    private static final Map<Class<?>, Method[]> CANNON_SLOTS = new ConcurrentHashMap<>();
 
     /* ---------------- internals ---------------- */
 

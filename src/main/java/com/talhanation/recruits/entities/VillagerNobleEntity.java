@@ -1,11 +1,11 @@
 package com.talhanation.recruits.entities;
 
-
 import com.talhanation.recruits.FactionEvents;
 import com.talhanation.recruits.Main;
 import com.talhanation.recruits.RecruitEvents;
 import com.talhanation.recruits.VillageEvents;
 import com.talhanation.recruits.config.RecruitsServerConfig;
+import com.talhanation.recruits.world.NobleReputation;
 import com.talhanation.recruits.world.RecruitsVillage;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.server.level.ServerLevel;
@@ -332,7 +332,8 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
         for (RecruitsHireTrade trade : possibleTrades) {
             // Kopie erstellen, falls Trades als Templates dienen
             RecruitsHireTrade copy = trade.copy();
-            copy.maxUses = 2 + rnd.nextInt(3);
+            // companions and workers start with fewer uses than recruits, at least one
+            copy.maxUses = Math.max(1, RecruitsHireTradesRegistry.scaleUses(copy.resourceLocation, 2 + rnd.nextInt(3), this.random));
             copy.uses = copy.maxUses;
             current.add(copy);
         }
@@ -377,7 +378,7 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
         List<RecruitsHireTrade> list = this.getTrades();
 
         for (RecruitsHireTrade trade : list) {
-            trade.uses += random.nextInt(1,4);
+            trade.uses += RecruitsHireTradesRegistry.scaleUses(trade.resourceLocation, random.nextInt(1,4), random);
             if(trade.uses > trade.maxUses) trade.uses = trade.maxUses;
         }
 
@@ -390,7 +391,7 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
         List<RecruitsHireTrade> list = this.getTrades();
 
         for (RecruitsHireTrade trade : list) {
-            trade.uses += 1;
+            trade.uses += RecruitsHireTradesRegistry.scaleUses(trade.resourceLocation, 1, random);
             if(trade.uses > trade.maxUses) trade.uses = trade.maxUses;
         }
 
@@ -423,7 +424,8 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
         List<RecruitsHireTrade> list = this.getTrades();
 
         for (RecruitsHireTrade trade : list) {
-            trade.maxUses += Math.min(7 , 2 + random.nextInt(3));
+            // a new trader level: more uses, for companions and workers fewer (see RecruitsHireTradesRegistry#getGrowth)
+            trade.maxUses += RecruitsHireTradesRegistry.scaleUses(trade.resourceLocation, Math.min(7 , 2 + random.nextInt(3)), this.random);
         }
         setTrades(list);
     }
@@ -437,6 +439,14 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
     }
 
     public void doTrade(ResourceLocation resourceLocation){
+        doTrade(resourceLocation, 0);
+    }
+
+    /**
+     * Ein Anheuern bei diesem Noble. Der Ruf des Käufers im Dorf wirkt: der Noble steigt schneller auf
+     * ({@link NobleReputation#getLevelFactor}) und manchmal bleibt die Nutzung übrig ({@link NobleReputation#getSpareChance}).
+     */
+    public void doTrade(ResourceLocation resourceLocation, int reputation){
         RecruitsHireTrade trade = null;
         List<RecruitsHireTrade> list = this.getTrades();
         for(RecruitsHireTrade canditade : list){
@@ -448,9 +458,10 @@ public class VillagerNobleEntity extends AbstractRecruitEntity implements ICanTr
 
         if(trade == null) return;
 
-        trade.uses -= 1;
+        if (this.random.nextDouble() >= NobleReputation.getSpareChance(reputation)) trade.uses -= 1;
 
-        addTraderProgress(15);
+        // reputation of the buyer and the unit type (workers bring more, see RecruitsHireTradesRegistry#getExperience)
+        addTraderProgress((int) Math.round(15 * NobleReputation.getLevelFactor(reputation) * RecruitsHireTradesRegistry.getExperience(resourceLocation)));
 
         this.setTrades(list);
     }

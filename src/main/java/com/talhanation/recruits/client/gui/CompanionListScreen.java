@@ -92,6 +92,8 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
     private UUID ordersCompanion;
     private Button ordersButton;
     private Button sendButton;
+    /** The orders screen opened from here right now, see {@link #isRemoteOrders}. */
+    private static java.lang.ref.WeakReference<Screen> openOrdersScreen = new java.lang.ref.WeakReference<>(null);
 
     public CompanionListScreen(MessengerEntity messenger, Player player) {
         super(TITLE, 236, 0);
@@ -140,12 +142,7 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         ordersButton.setTooltip(Tooltip.create(TOOLTIP_ORDERS));
         addRenderableWidget(ordersButton);
 
-        sendButton = new ExtendedButton(guiLeft + 82, buttonY, 72, 20, BUTTON_SEND,
-                button -> {
-                    Main.SIMPLE_CHANNEL.sendToServer(new MessageSendRemoteOrders(messenger.getUUID(), true));
-                    ordersCompanion = null;
-                    minecraft.setScreen(null);
-                });
+        sendButton = new ExtendedButton(guiLeft + 82, buttonY, 72, 20, BUTTON_SEND, button -> this.sendMessenger());
         sendButton.setTooltip(Tooltip.create(TOOLTIP_SEND));
         addRenderableWidget(sendButton);
 
@@ -160,6 +157,45 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         if (searchBox != null) {
             searchBox.tick();
         }
+    }
+
+    /** The Messenger leaves with the orders written so far. */
+    private void sendMessenger() {
+        Main.SIMPLE_CHANNEL.sendToServer(new MessageSendRemoteOrders(this.messenger.getUUID(), true));
+        this.ordersCompanion = null;
+        openOrdersScreen = new java.lang.ref.WeakReference<>(null);
+        Minecraft.getInstance().setScreen(null);
+    }
+
+    /**
+     * The screen shows orders for a far companion, opened from this list: its sub screens (e.g. the claim list of
+     * the commander) lead back to it instead of closing, so the Messenger can be sent from there.
+     */
+    public static boolean isRemoteOrders(@Nullable Screen screen) {
+        return screen != null && screen == openOrdersScreen.get();
+    }
+
+    /** "Send Messenger" right in the orders screen, no need to go back to the list first. */
+    private Button sendButton() {
+        Button button = new ExtendedButton(0, 0, 90, 20, BUTTON_SEND, btn -> this.sendMessenger());
+        button.setTooltip(Tooltip.create(TOOLTIP_SEND));
+        return button;
+    }
+
+    /**
+     * Keeps the send button at the right of the orders screen. Every tick, because some screens build their
+     * widgets anew (clearWidgets) after a click.
+     */
+    private static void keepSendButton(RecruitsScreenBase screen, Button send, java.util.function.Consumer<Button> add) {
+        int x = screen.guiLeft + screen.xSize + 4;
+        int y = screen.guiTop;
+        if (x + send.getWidth() > screen.width) {
+            // no room at the side: above the top right corner
+            x = screen.guiLeft + screen.xSize - send.getWidth();
+            y = Math.max(0, screen.guiTop - send.getHeight() - 2);
+        }
+        send.setPosition(x, y);
+        if (!screen.children().contains(send)) add.accept(send);
     }
 
     /** Leaving without sending the Messenger: the orders written so far are thrown away. */
@@ -200,6 +236,20 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         if (governor != null) {
             GovernorSnapshot snapshot = GovernorSnapshot.fromNBT(governor);
             screen = snapshot.self == null ? null : new GovernorScreen(snapshot) {
+                private final Button send = sendButton();
+
+                @Override
+                protected void init() {
+                    super.init();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
+                @Override
+                public void tick() {
+                    super.tick();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
                 @Override
                 public void onClose() {
                     Minecraft.getInstance().setScreen(CompanionListScreen.this);
@@ -211,6 +261,7 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         }
         if (screen == null) return;
         this.ordersCompanion = companion;
+        openOrdersScreen = new java.lang.ref.WeakReference<>(screen);
         Minecraft.getInstance().setScreen(screen);
     }
 
@@ -243,6 +294,20 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
     private Screen ordersScreen(Entity companion) {
         if (companion instanceof AbstractLeaderEntity leader) {
             return new PatrolLeaderScreen(leader, this.player) {
+                private final Button send = sendButton();
+
+                @Override
+                protected void init() {
+                    super.init();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
+                @Override
+                public void tick() {
+                    super.tick();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
                 @Override
                 public void onClose() {
                     Minecraft.getInstance().setScreen(CompanionListScreen.this);
@@ -251,6 +316,20 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         }
         if (companion instanceof SiegeEngineerEntity siegeEngineer) {
             return new SiegeEngineerScreen(siegeEngineer, this.player) {
+                private final Button send = sendButton();
+
+                @Override
+                protected void init() {
+                    super.init();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
+                @Override
+                public void tick() {
+                    super.tick();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
                 @Override
                 public void onClose() {
                     Minecraft.getInstance().setScreen(CompanionListScreen.this);
@@ -259,6 +338,20 @@ public class CompanionListScreen extends ListScreenBase implements ICompanionSel
         }
         if (companion instanceof ScoutEntity scout) {
             return new ScoutScreen(scout, this.player) {
+                private final Button send = sendButton();
+
+                @Override
+                protected void init() {
+                    super.init();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
+                @Override
+                public void tick() {
+                    super.tick();
+                    keepSendButton(this, send, this::addRenderableWidget);
+                }
+
                 @Override
                 public void onClose() {
                     Minecraft.getInstance().setScreen(CompanionListScreen.this);

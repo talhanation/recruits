@@ -87,14 +87,54 @@ public final class NobleReputation {
         return (int) Math.round(-PRICE_FACTOR_PER_POINT * clamp(reputation) * 100D);
     }
 
-    public static Tier getRequiredTier(int tradeLevel) {
-        if (tradeLevel <= 1) return Tier.NEUTRAL;
-        if (tradeLevel == 2) return Tier.RESPECTED;
-        return Tier.HONORED;
+    /**
+     * Welche Trades der Noble anbietet, entscheidet nur noch sein eigenes Level. Der Ruf sperrt keine
+     * Trade-Level mehr, nur „Feindlich“ sperrt jeden Handel.
+     */
+    public static boolean isTradeLevelUnlocked(int reputation, int tradeLevel) {
+        return getTier(reputation) != Tier.HOSTILE;
     }
 
-    public static boolean isTradeLevelUnlocked(int reputation, int tradeLevel) {
-        return getTier(reputation).getMaxTradeLevel() >= Math.max(1, tradeLevel);
+    /** @deprecated Der Ruf sperrt keine Trade-Level mehr; jede Stufe außer „Feindlich“ reicht. */
+    @Deprecated
+    public static Tier getRequiredTier(int tradeLevel) {
+        return Tier.NEUTRAL;
+    }
+
+    /* ===================== Wirkung des Rufs ===================== */
+
+    /** Anheuern ohne Ruf-System (oder ohne Dorf): wie früher. */
+    public static final int DEFAULT_MIN_JOBLESS = 3;
+
+    /**
+     * Wie schnell der Noble durch ein Anheuern dieses Spielers aufsteigt: unter 0 ×0,75, neutral ×1,
+     * respektiert ×1,5, geehrt ×2.
+     */
+    public static double getLevelFactor(int reputation) {
+        return switch (getTier(reputation)) {
+            case HOSTILE -> 0D;
+            case NEUTRAL -> reputation < 0 ? 0.75D : 1D;
+            case RESPECTED -> 1.5D;
+            case HONORED -> 2D;
+        };
+    }
+
+    /** Chance, dass ein Anheuern keine Nutzung des Trades verbraucht: respektiert 10 %, geehrt 25 %. */
+    public static double getSpareChance(int reputation) {
+        return switch (getTier(reputation)) {
+            case RESPECTED -> 0.10D;
+            case HONORED -> 0.25D;
+            default -> 0D;
+        };
+    }
+
+    /** Arbeitslose Dorfbewohner, die das Dorf haben muss, damit einer Rekrut wird: neutral 3, respektiert 2, geehrt 1. */
+    public static int getMinJobless(int reputation) {
+        return switch (getTier(reputation)) {
+            case RESPECTED -> 2;
+            case HONORED -> 1;
+            default -> DEFAULT_MIN_JOBLESS;
+        };
     }
 
     /** Ruf-Änderung für die Fraktion: Δ / 2 (ganzzahlig, wie im Konzept). */

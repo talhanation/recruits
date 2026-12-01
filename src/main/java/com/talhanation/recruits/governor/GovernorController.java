@@ -3,6 +3,7 @@ package com.talhanation.recruits.governor;
 import com.talhanation.recruits.FactionEvents;
 import com.talhanation.recruits.GovernorEvent;
 import com.talhanation.recruits.VillageEvents;
+import com.talhanation.recruits.api.governor.GovernorAccess;
 import com.talhanation.recruits.api.governor.GovernorContext;
 import com.talhanation.recruits.api.governor.GovernorModules;
 import com.talhanation.recruits.api.governor.GovernorReport;
@@ -18,6 +19,7 @@ import com.talhanation.recruits.entities.SiegeEngineerEntity;
 import com.talhanation.recruits.entities.VillagerNobleEntity;
 import com.talhanation.recruits.world.NobleQuest;
 import com.talhanation.recruits.world.NobleQuestProgress;
+import com.talhanation.recruits.world.NobleQuestRegistry;
 import com.talhanation.recruits.world.NobleReputation;
 import com.talhanation.recruits.world.RecruitsClaim;
 import com.talhanation.recruits.world.RecruitsDiplomacyManager;
@@ -35,8 +37,10 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
-import net.minecraft.world.entity.npc.Villager;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraftforge.registries.ForgeRegistries;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
@@ -96,11 +100,14 @@ public class GovernorController {
         /** HIRE for a module: the request (entity type and callback). Null = garrison hire by unitType. */
         @Nullable
         HireRequest request;
-        /** QUEST: the village, the offer to accept (null = turn in the active quest). */
+        /** QUEST: the village, the offer to accept (null = turn in {@link #quest}). */
         @Nullable
         UUID village;
         @Nullable
         UUID offer;
+        /** QUEST: the owner's mission to turn in. */
+        @Nullable
+        UUID quest;
 
         Task(TaskType type, @Nullable BlockPos pos, @Nullable UUID entity, @Nullable GovernorUnitType unitType, int cost, boolean fromNoble) {
             this.type = type;
@@ -113,6 +120,8 @@ public class GovernorController {
     }
 
     private final GovernorEntity governor;
+    /** Alarm and siege: leads the reserve while the claim is threatened, see GovernorSiege. */
+    private final GovernorSiege siege;
     private final Map<UUID, Long> lastLoadoutCall = new HashMap<>();
     private final List<AbstractRecruitEntity> lastFree = new ArrayList<>();
     /** Guards on an upkeep break: recruit -> game time the break started. Their post is taken over by the reserve. */
@@ -136,6 +145,12 @@ public class GovernorController {
 
     public GovernorController(GovernorEntity governor) {
         this.governor = governor;
+        this.siege = new GovernorSiege(governor);
+    }
+
+    /** Alarm or siege in his claim right now. */
+    public boolean isAlarm() {
+        return siege.isAlarm();
     }
 
     // ------------------------------------------------------------------ tick
@@ -203,12 +218,15 @@ public class GovernorController {
         for (AbstractRecruitEntity recruit : garrison) byId.put(recruit.getUUID(), recruit);
 
         cleanupAssignments(level, data, byId);
+        // posts on the walls, behind the gates, patrol points on the streets - not while the alarm is on
+        if (!siege.isAlarm() && (slowTick || intervalCounter == 1)) GovernorAutoPosts.update(level, claim, data, garrison);
+        if (siege.prepare(level, claim, data, garrison)) onAlarmStarted(byId);
         updateBreaks(level, claim, data, byId);
         updatePatrols(data, byId, interval);
-        distribute(level, data, garrison, byId);
+        distribute(level, claim, data, garrison, byId);
 
         int patrolInterval = RecruitsServerConfig.GovernorPatrolInterval.get();
-        if (intervalCounter % Math.max(1, patrolInterval / interval) == 0) startPatrol(level, data);
+        if (!siege.isAlarm() && intervalCounter % Math.max(1, patrolInterval / interval) == 0) startPatrol(level, data);
 
         setSiegeEngineerPriority(level, claim, garrison);
         if (slowTick || intervalCounter == 1) manageUpkeepAndLoadout(level, claim, data, garrison);
@@ -232,6 +250,7 @@ public class GovernorController {
                     Component.translatable("gui.recruits.governor.status." + status.getKey())));
         }
         abortTask();
+        siege.stop(level);
         wasRuling = false;
         travelling = false;
         postTreasury = null;
@@ -291,7 +310,11 @@ public class GovernorController {
         if (claim.isUnderSiege) {
             if (!data.siegeNotified) {
                 data.siegeNotified = true;
-                notifyOwner(level, Component.translatable("chat.recruits.governor.under_siege", governor.getName().getString(), claim.getName()));
+                Component message = Component.translatable("chat.recruits.governor.under_siege", governor.getName().getString(), claim.getName());
+                UUID owner = governor.getOwnerUUID();
+                // offline: he hears it at his next login (G38)
+                if (owner != null && level.getServer().getPlayerList().getPlayer(owner) == null) data.addPendingNotice(owner, message);
+                else notifyOwner(level, message);
             }
         } else {
             data.siegeNotified = false;
@@ -400,7 +423,8 @@ public class GovernorController {
             boolean healed = recruit.getHealth() >= recruit.getMaxHealth() * 0.9F;
             if (timeout || (fed && healed)) {
                 recruit.forcedUpkeep = false;
-                if (!fed) breakCooldown.put(entry.getKey(), now + BREAK_RETRY_DELAY);
+                // still hungry, or the chest had no arrows for him: not again right away
+                if (!fed || GovernorSiege.outOfAmmo(recruit)) breakCooldown.put(entry.getKey(), now + BREAK_RETRY_DELAY);
                 iterator.remove();
             }
         }
@@ -420,7 +444,8 @@ public class GovernorController {
             AbstractRecruitEntity recruit = byId.get(id);
             if (recruit == null || !needsBreak(recruit)) continue;
             boolean starving = recruit.getHunger() < 10F;
-            if (claim.isUnderSiege && !starving) continue;
+            // alarm or siege: only who starves, or who has nothing left to shoot (G17, G26)
+            if (siege.isAlarm() && !starving && !GovernorSiege.outOfAmmo(recruit)) continue;
 
             GovernorPost upkeep = data.getNearest(GovernorPost.Type.UPKEEP, post.getStandPos());
             if (upkeep == null) continue;
@@ -435,15 +460,16 @@ public class GovernorController {
         }
     }
 
-    /** Hungry, or wounded and too hungry to heal - and nothing to eat in his pockets. */
+    /** Out of arrows or shot; or hungry, or wounded and too hungry to heal - and nothing to eat in his pockets. */
     private static boolean needsBreak(AbstractRecruitEntity recruit) {
+        if (GovernorSiege.outOfAmmo(recruit)) return true;
         if (recruit.getTarget() != null || recruit.hasFoodInInv()) return false;
         boolean hungry = recruit.getHunger() < 50F;
         boolean cannotHeal = recruit.getHealth() < recruit.getMaxHealth() && recruit.getHunger() < 70F;
         return hungry || cannotHeal;
     }
 
-    private void distribute(ServerLevel level, ClaimGovernorData data, List<AbstractRecruitEntity> garrison, Map<UUID, AbstractRecruitEntity> byId) {
+    private void distribute(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data, List<AbstractRecruitEntity> garrison, Map<UUID, AbstractRecruitEntity> byId) {
         Set<UUID> busy = new HashSet<>();
         for (GovernorPost post : data.getPosts()) if (post.getAssigned() != null) busy.add(post.getAssigned());
         for (ClaimGovernorData.Patrol patrol : data.patrols) busy.addAll(patrol.members);
@@ -490,10 +516,14 @@ public class GovernorController {
             }
         }
 
-        // 4. everyone else gathers at the nearest reserve, or around the Governor's post if there is none
+        // 4. alarm or siege: the Governor leads the reserve (GovernorSiege); who he does not lead stays at the reserve
+        Set<UUID> led = siege.command(level, claim, data, garrison, free);
+
+        // 5. everyone else gathers at the nearest reserve, or around the Governor's post if there is none
         List<GovernorPost> reserves = data.getPosts(GovernorPost.Type.RESERVE);
         Vec3 governorPost = getGovernorPost(level, data);
         for (AbstractRecruitEntity recruit : free) {
+            if (led.contains(recruit.getUUID())) continue;
             Vec3 center;
             if (reserves.isEmpty()) {
                 center = governorPost;
@@ -591,7 +621,8 @@ public class GovernorController {
 
     /** Without a task the Governor stands right at the treasury chest, or where a module sent him. */
     private void keepGovernorAtPost(ServerLevel level, ClaimGovernorData data) {
-        if (task != null) return;
+        // wounded in a fight he backs away from the enemy (GovernorSiege)
+        if (task != null || siege.isGovernorDisplaced()) return;
         holdAt(governor, visitTarget != null ? visitTarget : getGovernorPost(level, data), 0.1D);
     }
 
@@ -720,7 +751,7 @@ public class GovernorController {
 
             GovernorGarrison.setUpkeep(recruit, nearest);
 
-            if (claim.isUnderSiege) continue;
+            if (siege.isAlarm()) continue;
             if (recruit.getTarget() != null || recruit.forcedUpkeep) continue;
             Long last = lastLoadoutCall.get(recruit.getUUID());
             if (last != null && now - last < LOADOUT_COOLDOWN) continue;
@@ -821,9 +852,26 @@ public class GovernorController {
         task = null;
     }
 
+    /**
+     * G1, G9: the alarm or the siege has just begun. He drops what he was doing (taxes, quests, a walk to a noble) and
+     * goes back to his post - only carrying money to the treasury he finishes. Guards on an upkeep break go back on
+     * duty unless they starve or have nothing to shoot.
+     */
+    private void onAlarmStarted(Map<UUID, AbstractRecruitEntity> byId) {
+        if (task != null && task.type != TaskType.DEPOSIT) abortTask();
+        Iterator<Map.Entry<UUID, Long>> iterator = breaks.entrySet().iterator();
+        while (iterator.hasNext()) {
+            AbstractRecruitEntity recruit = byId.get(iterator.next().getKey());
+            if (recruit == null || recruit.getHunger() < 10F || GovernorSiege.outOfAmmo(recruit)) continue;
+            recruit.forcedUpkeep = false;
+            iterator.remove();
+        }
+    }
+
     /** Called when the Governor is appointed or removed from office. */
     public void reset() {
         task = null;
+        siege.stop(null);
         moduleHires.clear();
         breaks.clear();
         breakCooldown.clear();
@@ -831,6 +879,11 @@ public class GovernorController {
         postTreasury = null;
         postStand = null;
         lastFree.clear();
+    }
+
+    /** He has something to do: walking to the bell, a noble or the treasury. */
+    public boolean hasTask() {
+        return task != null;
     }
 
     public boolean isTravelling() {
@@ -888,8 +941,8 @@ public class GovernorController {
         long day = dayTime / 24000L;
         long time = dayTime % 24000L;
 
-        // the only time he leaves his post (apart from hiring): the villagers' meeting
-        if (treasuryOk && time >= MEETING_START && time < MEETING_END) {
+        // the only time he leaves his post (apart from hiring): the villagers' meeting - not while the claim is threatened
+        if (treasuryOk && !siege.isAlarm() && isMeeting(time, claim)) {
             if (planQuestTurnIn(level, claim, data)) return;
             if (planTaxes(level, claim, data, day, time)) return;
             if (planQuestAccept(level, claim, data, day)) return;
@@ -902,7 +955,7 @@ public class GovernorController {
         }
 
         // units the modules asked for (workers for new buildings) come before the garrison, the budget is shared
-        if (treasuryOk && planModuleHire(level, claim, data, day)) return;
+        if (treasuryOk && !siege.isAlarm() && planModuleHire(level, claim, data, day)) return;
 
         if (treasuryOk) planRecruiting(level, claim, data, garrison, day);
         else data.setRecruitStatus("no_treasury", "");
@@ -912,7 +965,9 @@ public class GovernorController {
 
     /** Taxes once a day at the meeting time, collected at the bell of the nearest village of the claim. */
     private boolean planTaxes(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data, long day, long time) {
-        if (data.getTaxLevel() <= 0 || data.getLastTaxDay() == day || time > 11000) return false;
+        if (data.getTaxLevel() <= 0 || data.getLastTaxDay() == day) return false;
+        // late at the meeting there is no time for the walk any more, the daily term has its own time
+        if (time > 11000 && !GovernorDayLoader.isDayTerm(claim.getUUID())) return false;
         List<RecruitsVillage> villages = GovernorManager.getVillages(claim);
         if (villages.isEmpty()) return false;
 
@@ -962,30 +1017,37 @@ public class GovernorController {
 
     // ------------------------------------------------------------------ village quests
 
-    /** A finished quest of the owner from a village of the claim: go to a noble there and turn it in. */
+    /** A finished mission of the owner from a noble of the claim: go to that noble and turn it in. */
     private boolean planQuestTurnIn(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data) {
         RecruitsVillageManager villageManager = VillageEvents.villageManager;
         UUID owner = governor.getOwnerUUID();
         if (data.getQuestMode() <= 0 || villageManager == null || owner == null) return false;
 
-        NobleQuestProgress progress = villageManager.getActiveQuest(owner);
-        if (progress == null || !progress.completed || progress.isExpired(level.getGameTime())) return false;
+        for (NobleQuestProgress progress : villageManager.getActiveQuests(owner)) {
+            if (!progress.completed || progress.isExpired(level.getGameTime())) continue;
+            if (!RecruitsVillageManager.canGovernorDo(progress.quest.type)) continue;
+            RecruitsVillage village = findClaimVillage(claim, progress.villageId);
+            if (village == null) continue;
+            VillagerNobleEntity noble = progress.nobleId != null
+                    ? findLoadedNoble(level, villageManager, village, progress.nobleId)
+                    : findNearestNoble(level, villageManager, village);
+            if (noble == null) continue;
 
-        RecruitsVillage village = findClaimVillage(claim, progress.villageId);
-        if (village == null) return false;
-        VillagerNobleEntity noble = findNearestNoble(level, villageManager, village);
-        if (noble == null) return false;
-
-        Task turnIn = new Task(TaskType.QUEST, null, noble.getUUID(), null, 0, false);
-        turnIn.village = village.getId();
-        task = turnIn;
-        return true;
+            Task turnIn = new Task(TaskType.QUEST, null, noble.getUUID(), null, 0, false);
+            turnIn.village = village.getId();
+            turnIn.quest = progress.quest.id;
+            task = turnIn;
+            return true;
+        }
+        return false;
     }
 
     /**
      * Once a day, when the owner's reputation in a village of the claim is below the chosen threshold and he has
-     * no quest running: take a quest of that village for him. A delivery is preferred if the treasury holds the
-     * items (the Governor brings them right away), otherwise a monster hunt the garrison can do. Never a bounty.
+     * no mission of the claim running: take a mission of a noble there for him, whatever he can do himself:
+     * a delivery or a tribute if the treasury holds the items or the coins (he brings them right away), the defense
+     * of a raid, a war or monster hunt for the garrison, the night watch if enough of the garrison stands in the
+     * village. Bounties, messengers and animals are left to the player.
      */
     private boolean planQuestAccept(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data, long day) {
         RecruitsVillageManager villageManager = VillageEvents.villageManager;
@@ -993,41 +1055,171 @@ public class GovernorController {
         if (data.getQuestMode() <= 0 || villageManager == null || owner == null || !RecruitsVillageManager.isQuestsEnabled()) return false;
         if (data.getLastQuestDay() == day) return false;
 
-        NobleQuestProgress active = villageManager.getActiveQuest(owner);
-        if (active != null && !active.isExpired(level.getGameTime())) return false;
+        List<RecruitsVillage> villages = GovernorManager.getVillages(claim);
+        // one mission of the claim at a time
+        for (NobleQuestProgress active : villageManager.getActiveQuests(owner)) {
+            if (active.isExpired(level.getGameTime())) continue;
+            for (RecruitsVillage village : villages) if (village.getId().equals(active.villageId)) return false;
+        }
 
         String faction = RecruitsVillageManager.getFactionOf(level.getServer(), owner);
         Container treasury = GovernorGarrison.getContainer(level, data.getTreasuryPos());
+        List<AbstractRecruitEntity> garrison = GovernorManager.findGarrison(level, claim, owner);
+        // what he may give away: nothing the claim keeps for its projects, its garrison, its budget
+        QuestBudget spare = new QuestBudget(level, claim, data, treasury, garrison, owner, day);
 
-        for (RecruitsVillage village : GovernorManager.getVillages(claim)) {
-            if (village.offersDay != day || village.offers.isEmpty()) continue;
+        for (RecruitsVillage village : villages) {
             int reputation = villageManager.getEffectiveReputation(village, owner, faction);
             if (!data.wantsQuest(reputation)) continue;
             if (RecruitsVillageManager.isReputationEnabled() && NobleReputation.getTier(reputation) == NobleReputation.Tier.HOSTILE) continue;
 
-            VillagerNobleEntity noble = findNearestNoble(level, villageManager, village);
-            if (noble == null) continue;
+            for (VillagerNobleEntity noble : villageManager.getLoadedNobles(level, village)) {
+                NobleQuest chosen = null;
+                int best = 0;
+                for (NobleQuest offer : villageManager.getOffers(level, village, noble.getUUID())) {
+                    if (offer.takenBy.contains(owner) || !RecruitsVillageManager.canGovernorDo(offer.type)) continue;
+                    int rank = rankForGovernor(level, village, offer, spare, garrison);
+                    if (rank > best) {
+                        best = rank;
+                        chosen = offer;
+                    }
+                }
+                if (chosen == null) continue;
 
-            NobleQuest delivery = null;
-            NobleQuest hunt = null;
-            for (NobleQuest offer : village.offers) {
-                if (offer.takenBy.contains(owner)) continue;
-                if (offer.type == NobleQuest.Type.DELIVERY && delivery == null && treasury != null && countItems(treasury, offer) >= offer.count) delivery = offer;
-                if (offer.type == NobleQuest.Type.MONSTER_HUNT && hunt == null) hunt = offer;
+                if (chosen.type == NobleQuest.Type.DELIVERY) takeItems(treasury, chosen, spare.allowance);
+                if (chosen.type == NobleQuest.Type.TRIBUTE) {
+                    takeCoins(treasury, chosen.count);
+                    // a tribute is spending: it counts against the daily budget
+                    data.addSpent(day, chosen.count);
+                }
+
+                data.setLastQuestDay(day);
+                Task accept = new Task(TaskType.QUEST, null, noble.getUUID(), null, 0, false);
+                accept.village = village.getId();
+                accept.offer = chosen.id;
+                task = accept;
+                return true;
             }
-            NobleQuest chosen = delivery != null ? delivery : hunt;
-            if (chosen == null) continue;
-
-            if (chosen == delivery) takeItems(treasury, chosen);
-
-            data.setLastQuestDay(day);
-            Task accept = new Task(TaskType.QUEST, null, noble.getUUID(), null, 0, false);
-            accept.village = village.getId();
-            accept.offer = chosen.id;
-            task = accept;
-            return true;
         }
         return false;
+    }
+
+    /**
+     * How much the Governor wants a mission, 0 if he cannot do it now: what he can finish at once first, then the
+     * raid, the war, the watch, the hunts.
+     */
+    private static int rankForGovernor(ServerLevel level, RecruitsVillage village, NobleQuest offer,
+                                       QuestBudget spare, List<AbstractRecruitEntity> garrison) {
+        return switch (offer.type) {
+            case DELIVERY -> spare.items(offer) >= offer.count ? 6 : 0;
+            case TRIBUTE -> spare.coins >= offer.count ? 5 : 0;
+            case RAID_DEFENSE -> garrison.isEmpty() ? 0 : 4;
+            case WAR_HUNT -> garrison.isEmpty() ? 0 : 3;
+            case GUARD -> {
+                int there = 0;
+                for (AbstractRecruitEntity recruit : garrison) {
+                    if (village.isInRange(level.dimension(), recruit.blockPosition())) there++;
+                }
+                yield there >= NobleQuestRegistry.guardRecruits(offer) ? 2 : 0;
+            }
+            case MONSTER_HUNT, RAIDER_HUNT -> garrison.isEmpty() ? 0 : 1;
+            default -> 0;
+        };
+    }
+
+    /**
+     * What the Governor may give away for missions of the nobles, worked out once per decision:
+     * <ul>
+     *     <li>items: what lies in the treasury, minus what the claim keeps for its projects (the modules: builds,
+     *     workers, crafter, specialities), minus the loadout of the garrison, minus food for its upkeep;</li>
+     *     <li>coins: nothing while the garrison is not full (hiring comes first) and only within the rest of the
+     *     daily budget; a day's budget always stays in the treasury.</li>
+     * </ul>
+     */
+    private static final class QuestBudget {
+        /** Food per recruit of the garrison that stays for the upkeep. */
+        private static final int FOOD_PER_RECRUIT = 8;
+
+        final Map<Item, Integer> allowance = new HashMap<>();
+        final int coins;
+
+        QuestBudget(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data, @Nullable Container treasury,
+                    List<AbstractRecruitEntity> garrison, UUID owner, long day) {
+            if (treasury == null) {
+                this.coins = 0;
+                return;
+            }
+            Map<Item, Integer> stock = new HashMap<>();
+            for (int i = 0; i < treasury.getContainerSize(); i++) {
+                ItemStack stack = treasury.getItem(i);
+                if (!stack.isEmpty()) stock.merge(stack.getItem(), stack.getCount(), Integer::sum);
+            }
+
+            // the projects of the claim (the modules know them)
+            Map<ResourceLocation, Integer> reserved = new HashMap<>();
+            ServerLevel overworld = level.getServer().overworld();
+            for (IGovernorModule module : GovernorModules.getAll()) {
+                GovernorContext ctx = GovernorAccess.forClaim(overworld, claim.getUUID(), module.id());
+                if (ctx == null) break;
+                try {
+                    module.collectReservedItems(ctx, reserved);
+                } catch (Exception ignored) {
+                    // a module that fails keeps nothing back
+                }
+            }
+            Map<Item, Integer> keep = new HashMap<>();
+            reserved.forEach((id, amount) -> {
+                Item item = ForgeRegistries.ITEMS.getValue(id);
+                if (item != null && item != Items.AIR) keep.merge(item, amount, Integer::sum);
+            });
+            // the loadout of the garrison is never given away
+            for (GovernorUnitType type : GovernorUnitType.values()) {
+                for (int slot = 0; slot < ClaimGovernorData.LOADOUT_SLOTS; slot++) {
+                    Item item = GovernorGarrison.getItem(data.getLoadout(type, slot));
+                    if (item != null && item != Items.AIR) keep.put(item, Integer.MAX_VALUE);
+                }
+            }
+            int foodReserve = garrison.size() * FOOD_PER_RECRUIT;
+
+            Item currency = GovernorGarrison.getCurrency();
+            stock.forEach((item, count) -> {
+                if (item == currency) return;
+                int kept = keep.getOrDefault(item, 0);
+                if (item.isEdible()) kept = (int) Math.min(Integer.MAX_VALUE, (long) kept + foodReserve);
+                int free = count - kept;
+                if (free > 0) allowance.put(item, free);
+            });
+
+            // coins: hiring first, then within the budget, a day's budget stays
+            int inTreasury = stock.getOrDefault(currency, 0);
+            boolean hiring = GovernorManager.countGarrison(level, claim, owner) < data.getTotalQuota();
+            int free = Math.min(data.getRemainingBudget(day), inTreasury - data.getBudgetPerDay());
+            this.coins = hiring ? 0 : Math.max(0, free);
+        }
+
+        /** How many of the delivery's items he may give away. */
+        int items(NobleQuest quest) {
+            int count = 0;
+            for (Map.Entry<Item, Integer> entry : allowance.entrySet()) {
+                if (quest.matchesDeliveryItem(new ItemStack(entry.getKey()))) count += entry.getValue();
+            }
+            return count;
+        }
+    }
+
+    /** Takes the coins of a tribute out of the treasury (they go to the village). */
+    private static void takeCoins(@Nullable Container container, int amount) {
+        if (container == null) return;
+        Item currency = GovernorGarrison.getCurrency();
+        for (int i = 0; i < container.getContainerSize() && amount > 0; i++) {
+            ItemStack stack = container.getItem(i);
+            if (!stack.is(currency)) continue;
+            int take = Math.min(amount, stack.getCount());
+            stack.shrink(take);
+            if (stack.isEmpty()) container.setItem(i, ItemStack.EMPTY);
+            amount -= take;
+        }
+        container.setChanged();
     }
 
     private void handleQuest(ServerLevel level, RecruitsClaim claim, Task current) {
@@ -1039,19 +1231,26 @@ public class GovernorController {
         String faction = RecruitsVillageManager.getFactionOf(level.getServer(), owner);
         String name = governor.getName().getString();
 
+        UUID questId = current.quest;
+        boolean delivered = false;
         if (current.offer != null) {
-            NobleQuestProgress progress = villageManager.acceptQuestFor(level, owner, faction, village, current.offer);
+            NobleQuestProgress progress = villageManager.acceptQuestFor(level, owner, faction, village, current.entity, current.offer);
             if (progress == null) return;
             notifyOwner(level, Component.translatable("chat.recruits.governor.quest_accepted", name, progress.quest.getDescription()));
-            if (progress.quest.type != NobleQuest.Type.DELIVERY) return;
-            // he brought the items: hand them over right away
-            governor.getCarried().clear();
+            if (progress.quest.type != NobleQuest.Type.DELIVERY && progress.quest.type != NobleQuest.Type.TRIBUTE) return;
+            // he brought the items or the coins: hand them over right away
+            if (progress.quest.type == NobleQuest.Type.DELIVERY) governor.getCarried().clear();
+            questId = progress.quest.id;
+            delivered = true;
         }
+        if (questId == null) return;
 
-        NobleQuestProgress progress = villageManager.getActiveQuest(owner);
-        if (progress == null) return;
-        Component description = progress.quest.getDescription();
-        int reward = villageManager.turnInQuestFor(level, owner, faction, village, current.offer != null);
+        Component description = null;
+        for (NobleQuestProgress progress : villageManager.getActiveQuests(owner)) {
+            if (progress.quest.id.equals(questId)) description = progress.quest.getDescription();
+        }
+        if (description == null) return;
+        int reward = villageManager.turnInQuestFor(level, owner, faction, village, questId, delivered);
         if (reward < 0) return;
         governor.setPurse(governor.getPurse() + reward);
         governor.addGovernorXp(XP_QUEST);
@@ -1063,6 +1262,14 @@ public class GovernorController {
         if (villageId == null) return null;
         for (RecruitsVillage village : GovernorManager.getVillages(claim)) {
             if (village.getId().equals(villageId)) return village;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static VillagerNobleEntity findLoadedNoble(ServerLevel level, RecruitsVillageManager villageManager, RecruitsVillage village, UUID nobleId) {
+        for (VillagerNobleEntity noble : villageManager.getLoadedNobles(level, village)) {
+            if (noble.getUUID().equals(nobleId)) return noble;
         }
         return null;
     }
@@ -1090,13 +1297,16 @@ public class GovernorController {
         return count;
     }
 
-    /** Moves the items of a delivery quest from the treasury into the Governor's hands. */
-    private void takeItems(Container container, NobleQuest quest) {
+    /** Moves the items of a delivery quest from the treasury into the Governor's hands, only what he may give away. */
+    private void takeItems(Container container, NobleQuest quest, Map<Item, Integer> allowance) {
         int left = quest.count;
         for (int i = 0; i < container.getContainerSize() && left > 0; i++) {
             ItemStack stack = container.getItem(i);
             if (!quest.matchesDeliveryItem(stack)) continue;
-            int take = Math.min(left, stack.getCount());
+            int may = allowance.getOrDefault(stack.getItem(), 0);
+            int take = Math.min(Math.min(left, stack.getCount()), may);
+            if (take <= 0) continue;
+            allowance.put(stack.getItem(), may - take);
             ItemStack taken = stack.copy();
             taken.setCount(take);
             governor.getCarried().add(taken);
@@ -1123,7 +1333,7 @@ public class GovernorController {
         long dayTime = level.getDayTime();
         long day = dayTime / 24000L;
         long time = dayTime % 24000L;
-        if (time < MEETING_START || time >= MEETING_END || data.getLastModuleDay() == day) return;
+        if (!isMeeting(time, claim) || data.getLastModuleDay() == day) return;
         data.setLastModuleDay(day);
 
         // requests nobody could serve for too long are dropped, the modules ask again now if they still need them
@@ -1134,6 +1344,11 @@ public class GovernorController {
         GovernorReport report = new GovernorReport();
         GovernorModules.forEach("appendReport", module -> module.appendReport(context(level, claim, data, module), report));
         if (!report.isEmpty()) deliverReport(level, claim, data, report);
+    }
+
+    /** The villagers' meeting, or the daily term of an unloaded claim (GovernorDayLoader) at any time of day. */
+    private static boolean isMeeting(long time, RecruitsClaim claim) {
+        return (time >= MEETING_START && time < MEETING_END) || GovernorDayLoader.isDayTerm(claim.getUUID());
     }
 
     private GovernorContext context(ServerLevel level, RecruitsClaim claim, ClaimGovernorData data, IGovernorModule module) {
@@ -1229,7 +1444,7 @@ public class GovernorController {
                     status = "too_expensive";
                     continue;
                 }
-                if (GovernorHiring.lacksVillager(level, noble)) {
+                if (GovernorHiring.lacksVillager(level, noble, owner)) {
                     status = "no_villagers";
                     continue;
                 }
@@ -1287,7 +1502,7 @@ public class GovernorController {
             if (price < 0 || price > governor.getPurse()) return false;
             Optional<EntityType<?>> type = EntityType.byString(id.toString());
             if (type.isEmpty()) return false;
-            unit = GovernorHiring.createFromNoble(level, noble, type.get());
+            unit = GovernorHiring.createFromNoble(level, noble, type.get(), owner);
             if (unit == null) return false;
             paid = price;
             fromNoble = noble;
@@ -1298,7 +1513,7 @@ public class GovernorController {
         else GovernorHiring.hireForOwner(level, unit, owner, governor.getOwnerName(), factionId);
         if (fromNoble != null) {
             level.addFreshEntity(unit);
-            fromNoble.doTrade(nobleTrade.resourceLocation);
+            fromNoble.doTrade(nobleTrade.resourceLocation, GovernorHiring.getReputation(level, owner, fromNoble));
         }
 
         governor.setPurse(governor.getPurse() - paid);
@@ -1360,6 +1575,8 @@ public class GovernorController {
         GovernorHiring.Sources sources = GovernorHiring.findSources(level, claim);
         List<AbstractRecruitEntity> freeRecruits = sources.freeUnits();
         Set<VillagerNobleEntity> nobles = sources.nobles();
+        // alarm or siege (Q2): only nobles in the claim, he does not go out over the wall
+        if (siege.isAlarm()) nobles.removeIf(noble -> !GovernorManager.isInClaim(claim, noble.blockPosition()));
         freeRecruits.sort(Comparator.comparingDouble(r -> r.distanceToSqr(governor)));
 
         boolean nobleWithTrade = false;
@@ -1396,7 +1613,7 @@ public class GovernorController {
                     cheapest = Math.min(cheapest, price);
                     continue;
                 }
-                if (RecruitsServerConfig.NobleVillagerNeedsVillagers.get() && pickVillager(level, noble) == null) {
+                if (RecruitsServerConfig.NobleVillagerNeedsVillagers.get() && GovernorHiring.pickVillager(level, noble, owner) == null) {
                     noVillagers = true;
                     continue;
                 }
@@ -1423,11 +1640,6 @@ public class GovernorController {
     /** Price for the owner: the noble's reputation price, −1 if the owner may not buy it (embargo, reputation). */
     private int getPrice(ServerLevel level, @Nullable UUID owner, VillagerNobleEntity noble, RecruitsHireTrade trade) {
         return GovernorHiring.getPrice(level, owner, noble, trade);
-    }
-
-    @Nullable
-    private static Villager pickVillager(ServerLevel level, VillagerNobleEntity noble) {
-        return GovernorHiring.pickVillager(level, noble);
     }
 
     @Nullable
@@ -1461,7 +1673,7 @@ public class GovernorController {
             paid = price;
 
             // from one of the noble's villagers (look, name, items) or next to the noble, see GovernorHiring
-            recruit = GovernorHiring.createFromNoble(level, noble, current.unitType.getEntityType());
+            recruit = GovernorHiring.createFromNoble(level, noble, current.unitType.getEntityType(), owner);
             if (recruit == null) return false;
 
             GovernorGarrison.hireIntoGarrison(level, recruit, owner, ownerName, factionId, claim.getUUID());
@@ -1473,7 +1685,7 @@ public class GovernorController {
                     recruit.checkLevel();
                 }
             }
-            noble.doTrade(trade.resourceLocation);
+            noble.doTrade(trade.resourceLocation, GovernorHiring.getReputation(level, owner, noble));
         }
 
         governor.setPurse(governor.getPurse() - paid);

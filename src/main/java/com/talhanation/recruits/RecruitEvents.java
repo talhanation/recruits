@@ -503,6 +503,14 @@ public class RecruitEvents {
         Entity target = event.getEntity();
         Entity source = event.getSource().getEntity();
 
+        // the mount of a messenger on his way is as untouchable as he is
+        for (Entity passenger : target.getPassengers()) {
+            if (passenger instanceof MessengerEntity messenger && messenger.isUntouchable()) {
+                event.setCanceled(true);
+                return;
+            }
+        }
+
         if (!target.getCommandSenderWorld().isClientSide() && target instanceof LivingEntity livingTarget && source instanceof LivingEntity livingSource) {
             if (!canAttack(livingSource, livingTarget)){
                 event.setCanceled(true);

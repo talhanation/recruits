@@ -12,6 +12,15 @@ public interface IRangedRecruit extends RangedAttackMob {
     Random random = new Random();
     Predicate<ItemStack> getWeaponType();
 
+    /**
+     * He could shoot right now: a weapon and ammunition. A ranged recruit who cannot fights in melee like everybody
+     * else ({@link com.talhanation.recruits.entities.ai.RecruitMeleeAttackGoal}) and counts as infantry for a
+     * commander. Hold fire does not count here - who was told not to shoot does not charge either.
+     */
+    default boolean canShootNow() {
+        return true;
+    }
+
     /** Kept for the ranged goals; the rule applies to all recruits, see AttackUtil. */
     static boolean isTooDeepUnderwater(LivingEntity target) {
         return AttackUtil.isTooDeepUnderwater(target);

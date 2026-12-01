@@ -113,6 +113,12 @@ public class RecruitsGroupButton extends ExtendedButton {
         float infoScale = 0.5f;
         int lineY = this.getY() + this.height + 1;
 
+        // with a leader: his soldiers, the states of the command screen do not apply
+        if (group.leaderUUID != null) {
+            drawStateLine(guiGraphics, mc, Component.translatableWithFallback("gui.recruits.command.state.with_leader", "With Leader"), infoScale, lineY, 0xFFE0B040);
+            return;
+        }
+
         if (aggroState != null) {
             lineY = drawStateLine(guiGraphics, mc, aggroState, infoScale, lineY, 0xFFB0B0B0);
         }

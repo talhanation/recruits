@@ -240,7 +240,10 @@ public class NobleTradeScreen extends RecruitsScreenBase {
     private boolean hasEnoughVillagers() {
         int jobless = getJoblessVillagers();
         // unknown: the server checks anyway
-        return jobless < 0 || jobless >= RecruitsVillageManager.MIN_JOBLESS_FOR_HIRE;
+        // how many it needs depends on the player's reputation in the village
+        NobleVillageInfo info = getInfo();
+        int needed = info != null ? info.getMinJobless() : RecruitsVillageManager.MIN_JOBLESS_FOR_HIRE;
+        return jobless < 0 || jobless >= needed;
     }
 
     @Override
@@ -411,7 +414,8 @@ public class NobleTradeScreen extends RecruitsScreenBase {
 
                 guiGraphics.drawString(font, trade.title, x, y, -2039584, false);
                 if(locked){
-                    Component required = Component.translatable("gui.recruits.villager_noble.requires", NobleReputation.getRequiredTier(getTradeLevel(trade)).getName());
+                    // only a hostile village refuses to trade, the noble's level decides the rest
+                    Component required = NobleReputation.Tier.HOSTILE.getName();
                     guiGraphics.drawString(font, font.plainSubstrByWidth(required.getString(), xOffset - 2), x, y + yOffset + 5, 0xFFFF5555, false);
                 }
                 else {

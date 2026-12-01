@@ -95,9 +95,10 @@ public class MessageHireFromNobleVillager implements Message<MessageHireFromNobl
         if(RecruitsServerConfig.NobleVillagerNeedsVillagers.get()){
             // the villager comes from the noble's village (jobless residents), not from around the player;
             // the server picks him, the UUID from the client is not used any more
-            Villager villager = VillageEvents.villageManager != null ? VillageEvents.villageManager.pickVillagerForHire(serverLevel, villagerNoble) : null;
+            Villager villager = VillageEvents.villageManager != null ? VillageEvents.villageManager.pickVillagerForHire(serverLevel, villagerNoble, player.getUUID()) : null;
             if(villager == null){
-                player.sendSystemMessage(Component.translatable("chat.recruits.noble.no_villagers", RecruitsVillageManager.MIN_JOBLESS_FOR_HIRE));
+                int needed = VillageEvents.villageManager != null ? VillageEvents.villageManager.getMinJobless(serverLevel.getServer(), player.getUUID(), villagerNoble) : RecruitsVillageManager.MIN_JOBLESS_FOR_HIRE;
+                player.sendSystemMessage(Component.translatable("chat.recruits.noble.no_villagers", needed));
                 return;
             }
 
@@ -107,7 +108,9 @@ public class MessageHireFromNobleVillager implements Message<MessageHireFromNobl
             hired = VillagerEvents.spawnHiredRecruit(serverLevel, recruitType, player, group, price);
         }
 
-        if(hired) villagerNoble.doTrade(trade.resourceLocation);
+        // der Ruf des Spielers im Dorf: der Noble steigt schneller auf, manchmal bleibt die Nutzung übrig
+        int reputation = VillageEvents.villageManager != null ? VillageEvents.villageManager.getReputationAt(serverLevel.getServer(), player.getUUID(), villagerNoble) : 0;
+        if(hired) villagerNoble.doTrade(trade.resourceLocation, reputation);
         // new count of jobless villagers etc. for the open screen
         if(VillageEvents.villageManager != null) VillageEvents.villageManager.sendInfo(player, villagerNoble, false);
 
@@ -136,4 +139,4 @@ public class MessageHireFromNobleVillager implements Message<MessageHireFromNobl
         buf.writeBoolean(closing);
         buf.writeUUID(this.groupUUID);
     }
-}
+}

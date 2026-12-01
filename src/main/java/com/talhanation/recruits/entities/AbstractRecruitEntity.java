@@ -24,6 +24,7 @@ import com.talhanation.recruits.util.AttackUtil;
 import com.talhanation.recruits.world.RecruitsDiplomacyManager;
 import com.talhanation.recruits.world.RecruitsFaction;
 import com.talhanation.recruits.world.RecruitsGroup;
+import com.talhanation.recruits.entities.ai.commander.ArmyTracker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.nbt.CompoundTag;
@@ -125,6 +126,12 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
     public boolean needsTeamUpdate = true;
     public boolean needsGroupUpdate = true;
     public boolean forcedUpkeep;
+    /** Set by the Governor in a siege: a shooter on his post ducks behind the wall while he does not draw. Not saved. */
+    public boolean duckOnPost;
+    /** He crouches because of {@link #duckOnPost} (not because of looting). */
+    private boolean ducking;
+    /** Crouching he is this much of his height: lower behind a wall, the eyes still above a parapet of one block. */
+    private static final float CROUCH_HEIGHT = 0.8F;
     public boolean upkeepInProgress;
     public boolean remountAfterUpkeep;
     /** Spawned from a spawn egg, companion level still to apply in onAddedToWorld. Server side only, not saved. */
@@ -158,6 +165,28 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
     public boolean needsColorUpdate = true;
     public float moveSpeed = 1;
     public TargetingConditions targetingConditions;
+    /**
+     * Until this game time a commander leads this recruit: the commander chooses the targets. The recruit itself only
+     * takes enemies right next to him ({@link #COMMANDED_SELF_DEFENCE}), does not run after whoever shot at him from
+     * afar, does not alert the others and does not wander. Not saved: the commander renews it every few ticks, so it
+     * runs out on its own when he is gone.
+     */
+    public long commandedUntil;
+    /** Under a commander a recruit takes his own enemies only this close (blocks). */
+    public static final double COMMANDED_SELF_DEFENCE = 6.0D;
+    /**
+     * With the shield up the recruit faces this way (level) until {@link #shieldFacingUntil}, set by a commander: the
+     * line faces the enemy, also when it steps back. Without it he faces his target or who hurt him last.
+     */
+    @Nullable
+    private Vec3 shieldFacing;
+    private long shieldFacingUntil;
+    /** Until this game time he is too far from his group or his owner, see {@link #isStraggling()}. */
+    private long stragglingUntil;
+    /** Further than this from his owner or his place he is straggling (blocks) ... */
+    private static final double STRAGGLE_OUT = 10.0D;
+    /** ... and back with them closer than this (blocks). */
+    private static final double STRAGGLE_BACK = 5.0D;
 
     public AbstractRecruitEntity(EntityType<? extends AbstractInventoryEntity> entityType, Level world) {
         super(entityType, world);
@@ -221,7 +250,146 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
             this.yHeadRot = this.ownerRot;
             return 0;
         }
+        // shield up: the body does not turn to where he walks, it stays toward the enemy (see #travel)
+        if (this.isRaisingShield()) {
+            this.yBodyRot = this.getYRot();
+            return 0;
+        }
         return super.tickHeadTurn(yRot, animStep);
+    }
+
+    /////////////////////////////////// SHIELD /////////////////////////////////////////
+
+    /** The shield in the off hand is up (or going up). */
+    public boolean isRaisingShield() {
+        return this.isUsingItem() && this.getUsedItemHand() == net.minecraft.world.InteractionHand.OFF_HAND
+                && this.getVehicle() == null
+                && this.getOffhandItem().canPerformAction(net.minecraftforge.common.ToolActions.SHIELD_BLOCK);
+    }
+
+    /** A commander: with the shield up face this way until then, see {@link #shieldFacing}. */
+    public void faceWithShield(Vec3 forward, long until) {
+        this.shieldFacing = forward;
+        this.shieldFacingUntil = until;
+    }
+
+    /** A commander: he is too far from his group (or no longer), see {@link #isStraggling()}. */
+    public void setStraggling(boolean straggling) {
+        this.stragglingUntil = straggling ? this.getCommandSenderWorld().getGameTime() + 30L : 0L;
+    }
+
+    /**
+     * Too far from his group or his owner and not fighting: shield down and back at a run, the shield would only
+     * slow him down. With a commander the commander decides, else his owner or his place, see {@link #updateStraggling}.
+     */
+    public boolean isStraggling() {
+        return this.stragglingUntil > 0 && this.getCommandSenderWorld().getGameTime() < this.stragglingUntil;
+    }
+
+    private void updateStraggling() {
+        if (this.isCommanded()) return; // the commander decides, see CommanderBattle#updateShields
+        LivingEntity target = this.getTarget();
+        Vec3 place = null;
+        if (target == null || !target.isAlive()) {
+            if (this.getShouldHoldPos()) place = this.getHoldPos();
+            else if (this.isFollowing() && this.getOwner() != null) place = this.getOwner().position();
+        }
+        if (place == null) {
+            this.stragglingUntil = 0L;
+            return;
+        }
+        double dx = place.x - this.getX();
+        double dz = place.z - this.getZ();
+        double distance = Math.sqrt(dx * dx + dz * dz);
+        boolean straggling = this.isStraggling() ? distance > STRAGGLE_BACK : distance > STRAGGLE_OUT;
+        this.stragglingUntil = straggling ? this.getCommandSenderWorld().getGameTime() + 20L : 0L;
+    }
+
+    /** Where he faces with the shield up: the way his commander gave, else his enemy. Null: as he walks. */
+    @Nullable
+    private Float shieldYaw() {
+        if (!this.isRaisingShield()) return null;
+        Vec3 direction = null;
+        if (this.shieldFacing != null && this.getCommandSenderWorld().getGameTime() < this.shieldFacingUntil) {
+            direction = this.shieldFacing;
+        } else {
+            LivingEntity enemy = this.getTarget();
+            if (enemy == null || !enemy.isAlive()) enemy = this.getLastHurtByMob();
+            if (enemy != null && enemy.isAlive()) direction = enemy.position().subtract(this.position());
+        }
+        if (direction == null || direction.x * direction.x + direction.z * direction.z < 1.0E-4D) return null;
+        return (float) (Math.atan2(direction.z, direction.x) * (180.0D / Math.PI)) - 90.0F;
+    }
+
+    /**
+     * The step of the move control goes where he walks, but he keeps facing the enemy: the step is turned into his
+     * own frame, so he walks backwards or sideways and never turns his back on the enemy.
+     */
+    private Vec3 backpedal(Vec3 input, float yaw) {
+        Vec3 local = input;
+        double speed = Math.sqrt(input.x * input.x + input.z * input.z);
+        if (speed > 1.0E-4D) {
+            double wx, wz;
+            double tx = this.getMoveControl().getWantedX() - this.getX();
+            double tz = this.getMoveControl().getWantedZ() - this.getZ();
+            double length = Math.sqrt(tx * tx + tz * tz);
+            if (length > 0.05D) {
+                wx = tx / length * speed;
+                wz = tz / length * speed;
+            } else {
+                // no place to walk to: the step as it is, in the frame he is turned in now
+                double rot = Math.toRadians(this.getYRot());
+                wx = input.x * Math.cos(rot) - input.z * Math.sin(rot);
+                wz = input.z * Math.cos(rot) + input.x * Math.sin(rot);
+            }
+            double face = Math.toRadians(yaw);
+            double sin = Math.sin(face);
+            double cos = Math.cos(face);
+            local = new Vec3(wx * cos + wz * sin, input.y, wz * cos - wx * sin);
+        }
+        this.setYRot(yaw);
+        this.yBodyRot = yaw;
+        this.yHeadRot = yaw;
+        return local;
+    }
+
+    /**
+     * Asleep in a bed: no step from the goals or the move control, lying exactly on the bed. Other goals may still
+     * steer the navigation, the body stays where it lies until it wakes up.
+     */
+    @Override
+    public void travel(Vec3 input) {
+        if (this.isSleeping()) {
+            this.getNavigation().stop();
+            this.setDeltaMovement(Vec3.ZERO);
+            this.getSleepingPos().ifPresent(pos -> this.setPos(pos.getX() + 0.5D, pos.getY() + 0.6875D, pos.getZ() + 0.5D));
+            return;
+        }
+        // shield up: never the back to the enemy
+        Float yaw = this.level().isClientSide() ? null : this.shieldYaw();
+        if (yaw != null) input = this.backpedal(input, yaw);
+        super.travel(input);
+    }
+
+    /** Nobody pushes a sleeper out of his bed. */
+    @Override
+    public boolean isPushable() {
+        return !this.isSleeping() && super.isPushable();
+    }
+
+    /**
+     * The head part of a bed: lying there the body lies along the bed (the renderer puts the head on the sleeping
+     * position and the feet towards the foot). Lying on the foot part the body hangs out over the end of the bed.
+     */
+    public static BlockPos bedHead(net.minecraft.world.level.Level level, BlockPos pos) {
+        net.minecraft.world.level.block.state.BlockState state = level.getBlockState(pos);
+        if (state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)
+                && state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING)
+                && state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)
+                == net.minecraft.world.level.block.state.properties.BedPart.FOOT) {
+            return pos.relative(state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING));
+        }
+        return pos;
     }
 
     // @Override
@@ -236,13 +404,29 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
         if(this instanceof IRangedRecruit  && (this.tickCount + getTickPhase()) % 20 == 0) pickUpArrows();
         if(needsTeamUpdate) updateTeam();
         if(needsGroupUpdate) updateGroup();
+        if(duckOnPost || ducking) updateDucking();
 
+    }
+
+    /** Ducks between shots: down while not drawing or loading, up again to shoot. */
+    private void updateDucking() {
+        boolean duck = duckOnPost && this.isAlive() && this.onGround() && this.getVehicle() == null && !this.isUsingItem() && !this.isInWater();
+        if (duck == ducking) return;
+        ducking = duck;
+        this.setPose(duck ? Pose.CROUCHING : Pose.STANDING);
+    }
+
+    @Override
+    public @NotNull EntityDimensions getDimensions(@NotNull Pose pose) {
+        EntityDimensions dimensions = super.getDimensions(pose);
+        return pose == Pose.CROUCHING ? dimensions.scale(1.0F, CROUCH_HEIGHT) : dimensions;
     }
     public void tick() {
         super.tick();
         if(this.level().isClientSide()) return;
 
         this.collision.tick();
+        if ((this.tickCount + getTickPhase()) % 10 == 0) this.updateStraggling();
 
         if(despawnTimer > 0) despawnTimer--;
         if(despawnTimer == 0) recruitCheckDespawn();
@@ -263,6 +447,7 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
             RecruitEvents.recruitsCompanionManager.updatePosition(this);
         }
         if(remountAfterUpkeep && (this.tickCount + this.getId()) % 20 == 0 && !needsToGetFood()) tryRemountAfterUpkeep();
+        if(Math.floorMod(this.tickCount + this.getId(), 100) == 0) checkLeaderBond();
         // a Small Ships ground cannon pulls everyone touching it into its barrel - recruits are never its ammo
         if(this.getVehicle() != null && GroundCannon.isGroundCannon(this.getVehicle())) GroundCannon.handleRecruitInBarrel(this, this.getVehicle());
         if(getHunger() >=  70F && getHealth() < getMaxHealth()){
@@ -322,6 +507,26 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
         return 20;
     }
 
+    /**
+     * Bound to a leader (he does not listen, he follows the leader) while the group no longer belongs to that leader:
+     * the group was released, given to another leader or its leader died while this recruit was not loaded. Then he
+     * sets himself free; the leader could not, he was not in the world.
+     */
+    public void checkLeaderBond() {
+        // companions (messenger, leaders) bind themselves for their own reasons
+        if (this.getListen() || this.isGarrison() || this.getGroup() == null || this instanceof ICompanion) return;
+        UUID leader = this.getProtectUUID();
+        if (leader == null || RecruitEvents.recruitsGroupsManager == null) return;
+        RecruitsGroup group = RecruitEvents.recruitsGroupsManager.getGroup(this.getGroup());
+        if (group == null || leader.equals(group.leaderUUID)) return;
+        ArmyTracker.free(this);
+    }
+
+    /** A commander leads this recruit right now, see {@link #commandedUntil}. */
+    public boolean isCommanded() {
+        return this.commandedUntil > 0 && this.getCommandSenderWorld().getGameTime() < this.commandedUntil;
+    }
+
     public void searchForTargets() {
         if (!(this.getCommandSenderWorld() instanceof ServerLevel serverLevel)) return;
 
@@ -329,7 +534,8 @@ public abstract class AbstractRecruitEntity extends AbstractInventoryEntity{
     }
 
     private void searchForTargetsSync(ServerLevel serverLevel) {
-        AABB searchBox = this.getBoundingBox().inflate(40);
+        // under a commander only self-defence, the targets come from him
+        AABB searchBox = this.getBoundingBox().inflate(this.isCommanded() ? COMMANDED_SELF_DEFENCE : 40);
         List<LivingEntity> nearby = serverLevel.getEntitiesOfClass(
                 LivingEntity.class,
                 searchBox,
